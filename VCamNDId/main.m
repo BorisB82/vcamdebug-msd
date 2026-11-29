@@ -16,6 +16,7 @@
 #import <sys/mman.h>
 #import <sys/stat.h>
 #import <fcntl.h>
+#import <time.h>
 #import <unistd.h>
 #import <stdatomic.h>
 #import <pthread.h>
@@ -112,18 +113,29 @@ typedef struct {
     NSString *url;       // explicit ip:port, or nil
     NSString *extraIps;  // comma-separated IPs for unicast discovery, or nil
     BOOL enabled;
+    BOOL ignoreDemand;   // if YES, receive even when no camera is consuming (legacy always-on)
 } VCamNDIConfig;
 
 static VCamNDIConfig readConfig(void) {
-    VCamNDIConfig c = { .source = nil, .url = nil, .extraIps = nil, .enabled = YES };
+    VCamNDIConfig c = { .source = nil, .url = nil, .extraIps = nil, .enabled = YES, .ignoreDemand = NO };
     NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:kConfigPlist];
     if ([d isKindOfClass:NSDictionary.class]) {
         if ([d[@"source"]    isKindOfClass:NSString.class]) c.source   = d[@"source"];
         if ([d[@"url"]       isKindOfClass:NSString.class]) c.url      = d[@"url"];
         if ([d[@"extra_ips"] isKindOfClass:NSString.class]) c.extraIps = d[@"extra_ips"];
-        if (d[@"enabled"] != nil) c.enabled = [d[@"enabled"] boolValue];
+        if (d[@"enabled"] != nil)       c.enabled      = [d[@"enabled"] boolValue];
+        if (d[@"ignore_demand"] != nil) c.ignoreDemand = [d[@"ignore_demand"] boolValue];
     }
     return c;
+}
+
+// Demand gate: mediaserverd rewrites VCAMNDI_DEMAND_PATH while a camera is actively consuming
+// replaced frames in NDI mode. Fresh mtime => keep the receiver up; stale/absent => idle so the
+// NDI source's bandwidth is freed. This is the fix for the receiver running 24/7.
+static BOOL demandFresh(void) {
+    struct stat st;
+    if (stat(VCAMNDI_DEMAND_PATH, &st) != 0) return NO;   // never touched => no camera consuming
+    return (time(NULL) - st.st_mtime) <= VCAMNDI_DEMAND_TIMEOUT_SEC;
 }
 
 static void fourccToStr(int fcc, char out[5]) {
@@ -280,6 +292,17 @@ int main(int argc, char *argv[]) {
                     }
                 }
 
+                // Demand gate: if no camera is actively consuming (and not overridden via
+                // ignore_demand), stay idle — finder stays warm, but create NO receiver, so the
+                // NDI source's bandwidth stays free for other devices. Re-checked ~1 Hz; when a
+                // camera opens, the next iteration proceeds to connect.
+                if (!cfg.ignoreDemand && !demandFresh()) {
+                    if (pubOK) pub_set_enabled(&gPub, NO);
+                    writeStats(@"idle-nodemand", nil, 0, 0, 0, 0.0, framesTotal);
+                    for (int i = 0; i < 10 && !gReload; i++) [NSThread sleepForTimeInterval:0.1];
+                    continue;
+                }
+
                 // Resolve a source: explicit url, else substring match, else first found.
                 NDIlib_source_t chosen = (NDIlib_source_t){0};
                 NSString *chosenName = nil;
@@ -416,6 +439,11 @@ int main(int argc, char *argv[]) {
                             // Re-read config so enabled=false / source change takes effect.
                             VCamNDIConfig c2 = readConfig();
                             if (!c2.enabled) stayConnected = NO;
+                            // Camera stopped consuming? Drop the receiver so bandwidth is freed.
+                            else if (!c2.ignoreDemand && !demandFresh()) {
+                                ev(@"demand stale -> disconnecting receiver (bandwidth freed)");
+                                stayConnected = NO;
+                            }
                         }
                     }
                 }

@@ -15,6 +15,13 @@
 #include <stdint.h>
 
 #define VCAMNDI_PATH        "/var/mobile/Media/DCIM/vcam_ndi_frames.bin"
+
+// Consumer->producer demand signal. mediaserverd rewrites this file's mtime while a camera
+// session is actively consuming replaced frames in NDI mode. The daemon keeps mDNS discovery
+// warm but only creates its (bandwidth-heavy) NDI receiver while this mtime is fresh — so an
+// idle app / closed camera / sleeping phone frees the NDI source's bandwidth for other devices.
+#define VCAMNDI_DEMAND_PATH        "/var/mobile/Media/DCIM/vcam_ndi_demand"
+#define VCAMNDI_DEMAND_TIMEOUT_SEC 3
 #define VCAMNDI_MAGIC       0x56434E31u   /* 'VCN1' */
 #define VCAMNDI_ABI         1u
 #define VCAMNDI_RING        3u

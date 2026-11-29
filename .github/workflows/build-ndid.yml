@@ -6,6 +6,7 @@ on:
     paths:
       - 'VCamNDId/**'
       - 'third_party/NDI/**'
+      - 'common/**'
       - '.github/workflows/build-ndid.yml'
   workflow_dispatch:
 

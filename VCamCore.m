@@ -10,11 +10,14 @@
 #import "VCamFrameSource.h"
 #import "GPUImageProcessor.h"
 #import "VCamRecorder.h"
+#import "VCamNDIShared.h"
 
 #import <mach/mach_time.h>
 #import <sys/stat.h>
 #import <stdatomic.h>
 #import <notify.h>
+#import <fcntl.h>
+#import <unistd.h>
 
 static NSString *const kVCamDefaultVideo = @"/var/mobile/Media/DCIM/vcam.mp4";
 static NSString *const kVCamConfigPlist  = @"/var/mobile/Media/DCIM/vcam_msd.plist";
@@ -85,6 +88,8 @@ static inline BOOL vcam_isLossyDestination(OSType fmt) {
     dispatch_queue_t _renderQueue;
     dispatch_source_t _renderTimer;
     uint64_t _lastRenderedID;
+
+    double _lastNDIDemandWrite;   // throttles the NDI demand heartbeat (emit thread)
 }
 
 + (instancetype)shared {
@@ -319,9 +324,21 @@ static inline BOOL vcam_isLossyDestination(OSType fmt) {
     return atomic_load_explicit(&_enabled, memory_order_relaxed);
 }
 
+// Touch the NDI demand file so the daemon knows a camera is actively consuming frames and
+// should keep its receiver up. Only meaningful in NDI mode; throttled to ~2/sec. Called on the
+// emit hot path, so it must stay cheap — the throttle makes the actual write rare.
+- (void)noteNDIDemand {
+    double now = NSProcessInfo.processInfo.systemUptime;
+    if (now - _lastNDIDemandWrite < 0.5) return;
+    _lastNDIDemandWrite = now;
+    int fd = open(VCAMNDI_DEMAND_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) { (void)write(fd, "1", 1); close(fd); }
+}
+
 - (BOOL)replaceInPlace:(CMSampleBufferRef)sb {
     if (!sb) return NO;
     atomic_fetch_add_explicit(&_hitTotal, 1, memory_order_relaxed);
+    if (_ndiMode) [self noteNDIDemand];   // signal the daemon: a camera is live in NDI mode
 
     CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(sb);
     if (!fmt || CMFormatDescriptionGetMediaType(fmt) != kCMMediaType_Video) {
