@@ -1,8 +1,17 @@
-// Background AVAssetReader loop decoding the source mp4 to 32BGRA; publishes the latest
-// CVPixelBuffer (retained) and a monotonic frame id under an os_unfair_lock. Each frame is paced to
-// its own presentation timestamp (so constant, variable and fractional frame rates all play at the
-// media's true timing). The AVURLAsset is cached and reused across loops; only the one-shot
-// AVAssetReader is recreated at EOF, so re-looping doesn't re-parse the file (no per-loop hitch).
+// Background video source with a time-based decode-ahead ring.
+//
+// A decode thread reads the clip to 32BGRA and fills a ring of frames, each tagged with a
+// presentation time on a MONOTONIC timeline that continues across loops (loop N's frames follow
+// loop N-1's with no gap). The decoder paces itself to realtime so it stays a small, bounded lead
+// ahead of playback.
+//
+// The consumer (VCamCore's render pump) doesn't take "the latest frame" — it asks for the frame
+// whose timeline interval contains the current playhead (wall clock since playback anchored). So a
+// given source frame is presented for a consistent span regardless of how the decode, render-pump
+// and camera clocks drift against each other. That removes the phase-beat stutter you get from
+// "show whatever was published last", and because the next loop's frames are already in the ring
+// before the playhead reaches them, looping is seamless (no reopen freeze at the seam).
+//
 // Does not apply the track preferredTransform, so frames are produced in stored pixel orientation.
 
 #import "LocalVideoPlayer.h"
@@ -11,37 +20,55 @@
 #import <stdatomic.h>
 
 static const NSTimeInterval kFrameInterval = 1.0 / 30.0;
+static const NSTimeInterval kLeadSeconds   = 0.12;   // how far ahead of the playhead to decode
+#define VP_RING 16                                   // frames buffered; must exceed the lead
+
+typedef struct {
+    CVPixelBufferRef pb;   // retained
+    double t;              // timeline presentation time (seconds, monotonic across loops)
+    uint64_t no;          // monotonic frame number (used as the downstream cache id)
+} VPFrame;
 
 @implementation LocalVideoPlayer {
     NSString *_path;
     dispatch_queue_t _queue;
-    os_unfair_lock _frameLock;
-    CVPixelBufferRef _latestFrame;
-    _Atomic uint64_t _frameID;
+    os_unfair_lock _lock;            // guards the ring + anchor + selection
+
+    VPFrame _ring[VP_RING];
+    int _head;                       // index of next slot to write
+    int _count;                      // valid frames in the ring (<= VP_RING)
+    uint64_t _frameCounter;          // assigns VPFrame.no
+
     BOOL _running;
     AVAssetReader *_reader;
     AVAssetReaderTrackOutput *_output;
-    AVURLAsset *_asset;              // cached across loops so re-looping doesn't re-parse the file
-    AVAssetTrack *_track;            // the video track of _asset
-    NSTimeInterval _frameInterval;   // fixed-cadence fallback = 1/source-fps (used only w/o PTS)
-    CMTime _firstPTS;                // presentation time of this reader session's first frame
-    NSTimeInterval _anchorUptime;    // wall-clock uptime that _firstPTS maps to
+    AVURLAsset *_asset;              // cached + reused across loops (no re-parse per loop)
+    AVAssetTrack *_track;
+    double _frameInterval;           // 1/source-fps; used only to bridge the loop seam
+
+    // Decode-thread timeline state.
+    double _loopBase;                // timeline offset for the current loop
+    CMTime _clipFirstPTS;            // first sample PTS of the current reader session
+    double _lastTimelinePTS;         // most recent frame's timeline time
+
+    // Playback anchor (shared): playhead = (now - _startUptime) + _startPTS.
+    BOOL _anchored;
+    double _startUptime;
+    double _startPTS;
 }
 
 - (instancetype)initWithPath:(NSString *)path {
     if ((self = [super init])) {
         _path = [path copy];
         _queue = dispatch_queue_create("com.vcamplus.msd.decoder", DISPATCH_QUEUE_SERIAL);
-        _frameLock = OS_UNFAIR_LOCK_INIT;
+        _lock = OS_UNFAIR_LOCK_INIT;
         _frameInterval = kFrameInterval;
-        _firstPTS = kCMTimeInvalid;
+        _clipFirstPTS = kCMTimeInvalid;
     }
     return self;
 }
 
-- (void)dealloc {
-    [self stop];
-}
+- (void)dealloc { [self stop]; }
 
 - (void)start {
     @synchronized(self) {
@@ -57,14 +84,19 @@ static const NSTimeInterval kFrameInterval = 1.0 / 30.0;
         _running = NO;
     }
     [_reader cancelReading];
-    _reader = nil;
-    _output = nil;
-    _asset = nil;                 // reload the asset on next start (handles same-path replacement)
-    _track = nil;
-    _firstPTS = kCMTimeInvalid;
-    os_unfair_lock_lock(&_frameLock);
-    if (_latestFrame) { CFRelease(_latestFrame); _latestFrame = NULL; }
-    os_unfair_lock_unlock(&_frameLock);
+    _reader = nil; _output = nil;
+    _asset = nil; _track = nil;      // reload on next start (handles same-path replacement)
+    _clipFirstPTS = kCMTimeInvalid;
+    _loopBase = 0; _lastTimelinePTS = 0;
+
+    os_unfair_lock_lock(&_lock);
+    for (int i = 0; i < VP_RING; i++) {
+        if (_ring[i].pb) { CFRelease(_ring[i].pb); _ring[i].pb = NULL; }
+        _ring[i].t = 0; _ring[i].no = 0;
+    }
+    _head = 0; _count = 0; _frameCounter = 0;
+    _anchored = NO; _startUptime = 0; _startPTS = 0;
+    os_unfair_lock_unlock(&_lock);
 }
 
 - (void)setPath:(NSString *)path {
@@ -75,22 +107,9 @@ static const NSTimeInterval kFrameInterval = 1.0 / 30.0;
     if (wasRunning) [self start];
 }
 
-- (CVPixelBufferRef)latestFrameRetained {
-    os_unfair_lock_lock(&_frameLock);
-    CVPixelBufferRef pb = _latestFrame;
-    if (pb) CFRetain(pb);
-    os_unfair_lock_unlock(&_frameLock);
-    return pb;
-}
-
-- (uint64_t)latestFrameID {
-    return atomic_load_explicit(&_frameID, memory_order_relaxed);
-}
-
 - (BOOL)openReader {
-    // Parse the container only once; reuse the asset + track across loops. An AVAssetReader is
-    // one-shot (can't seek back), so looping still needs a fresh reader — but recreating only the
-    // reader is far cheaper than rebuilding the AVURLAsset, which is what caused the per-loop hitch.
+    // Parse the container once; reuse the asset + track. An AVAssetReader is one-shot, so each loop
+    // needs a fresh reader, but only rebuilding the reader (not the asset) keeps the loop cheap.
     if (!_asset) {
         _asset = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:_path]
                                      options:@{AVURLAssetPreferPreciseDurationAndTimingKey: @NO}];
@@ -103,10 +122,7 @@ static const NSTimeInterval kFrameInterval = 1.0 / 30.0;
 
     NSError *err = nil;
     _reader = [[AVAssetReader alloc] initWithAsset:_asset error:&err];
-    if (!_reader || err) {
-        NSLog(@"[vcam-msd] AVAssetReader create failed: %@", err);
-        return NO;
-    }
+    if (!_reader || err) { NSLog(@"[vcam-msd] AVAssetReader create failed: %@", err); return NO; }
     NSDictionary *settings = @{
         (NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
         (NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
@@ -119,18 +135,77 @@ static const NSTimeInterval kFrameInterval = 1.0 / 30.0;
         NSLog(@"[vcam-msd] AVAssetReader startReading failed: %@", _reader.error);
         return NO;
     }
-    // New reader session: re-anchor PTS-based pacing. The first decoded frame presents now and
-    // every later frame is paced to its own presentation time relative to it.
-    _firstPTS = kCMTimeInvalid;
-    _anchorUptime = NSProcessInfo.processInfo.systemUptime;
+    _clipFirstPTS = kCMTimeInvalid;   // first frame of this reader session defines the clip origin
     return YES;
+}
+
+// Append a decoded frame (retained) to the ring, releasing whatever old frame it overwrites.
+- (void)pushFrame:(CVPixelBufferRef)pb time:(double)t {
+    os_unfair_lock_lock(&_lock);
+    VPFrame *slot = &_ring[_head];
+    if (slot->pb) CFRelease(slot->pb);
+    CFRetain(pb);
+    slot->pb = pb; slot->t = t; slot->no = ++_frameCounter;
+    _head = (_head + 1) % VP_RING;
+    if (_count < VP_RING) _count++;
+    os_unfair_lock_unlock(&_lock);
+}
+
+// Caller holds _lock. Returns the ring index whose frame should be shown at `now`, or -1 if empty.
+// Anchors playback on first use, and re-anchors if the decoder has fallen far behind (underrun).
+- (int)selectIndexLocked:(double)now {
+    if (_count == 0) return -1;
+    int tail = (_head - _count + VP_RING) % VP_RING;
+
+    if (!_anchored) { _anchored = YES; _startUptime = now; _startPTS = _ring[tail].t; }
+    double playhead = (now - _startUptime) + _startPTS;
+
+    int newest = (_head - 1 + VP_RING) % VP_RING;
+    if (playhead > _ring[newest].t + 0.5) {          // decoder underran badly -> resync to newest
+        _startUptime = now; _startPTS = _ring[newest].t;
+        return newest;
+    }
+    // Frames are in increasing time order from tail..newest; pick the latest with t <= playhead.
+    int best = tail;
+    for (int i = 0; i < _count; i++) {
+        int idx = (tail + i) % VP_RING;
+        if (_ring[idx].t <= playhead) best = idx; else break;
+    }
+    return best;
+}
+
+- (CVPixelBufferRef)latestFrameRetained {
+    double now = NSProcessInfo.processInfo.systemUptime;
+    os_unfair_lock_lock(&_lock);
+    int idx = [self selectIndexLocked:now];
+    CVPixelBufferRef pb = (idx >= 0) ? _ring[idx].pb : NULL;
+    if (pb) CFRetain(pb);
+    os_unfair_lock_unlock(&_lock);
+    return pb;
+}
+
+- (uint64_t)latestFrameID {
+    double now = NSProcessInfo.processInfo.systemUptime;
+    os_unfair_lock_lock(&_lock);
+    int idx = [self selectIndexLocked:now];
+    uint64_t no = (idx >= 0) ? _ring[idx].no : 0;
+    os_unfair_lock_unlock(&_lock);
+    return no;
+}
+
+// Read the shared anchor (set by the consumer on first use). Returns NO until playback has started.
+- (BOOL)anchorUptime:(double *)u pts:(double *)p {
+    os_unfair_lock_lock(&_lock);
+    BOOL a = _anchored; double uu = _startUptime, pp = _startPTS;
+    os_unfair_lock_unlock(&_lock);
+    if (a) { *u = uu; *p = pp; }
+    return a;
 }
 
 - (void)decodeLoop {
     NSLog(@"[vcam-msd] decoder loop starting (path=%@)", _path);
     while (1) {
-        BOOL running;
-        @synchronized(self) { running = _running; }
+        BOOL running; @synchronized(self) { running = _running; }
         if (!running) break;
 
         @autoreleasepool {
@@ -139,43 +214,41 @@ static const NSTimeInterval kFrameInterval = 1.0 / 30.0;
                 if (![self openReader]) { [NSThread sleepForTimeInterval:0.5]; continue; }
             }
 
-            CMSampleBufferRef sb = [_output copyNextSampleBuffer];
-            if (!sb) {                       // EOF (or error): loop. openReader reuses the asset.
-                [_reader cancelReading];
-                _reader = nil; _output = nil;
-                continue;
+            // Don't race through the file before playback has anchored: once the ring is full,
+            // wait for the consumer to start (which sets the anchor) so we decode in step with it.
+            double au, ap;
+            if (![self anchorUptime:&au pts:&ap]) {
+                BOOL full; os_unfair_lock_lock(&_lock); full = (_count >= VP_RING); os_unfair_lock_unlock(&_lock);
+                if (full) { [NSThread sleepForTimeInterval:0.005]; continue; }
             }
 
-            // Pace each frame to its own presentation timestamp, so playback matches the media's
-            // real timing — constant, variable, or fractional frame rate alike. Sleep BEFORE
-            // publishing so the frame becomes visible at its presentation time.
-            CMTime pts = CMSampleBufferGetPresentationTimeStamp(sb);
-            if (CMTIME_IS_VALID(pts)) {
-                if (!CMTIME_IS_VALID(_firstPTS)) {
-                    _firstPTS = pts;                                     // first frame: present now
-                    _anchorUptime = NSProcessInfo.processInfo.systemUptime;
-                }
-                NSTimeInterval mediaElapsed = CMTimeGetSeconds(CMTimeSubtract(pts, _firstPTS));
-                if (mediaElapsed < 0) mediaElapsed = 0;
-                NSTimeInterval now   = NSProcessInfo.processInfo.systemUptime;
-                NSTimeInterval delay = (_anchorUptime + mediaElapsed) - now;
-                if (delay > 0)         [NSThread sleepForTimeInterval:delay];
-                else if (delay < -0.5) _anchorUptime = now - mediaElapsed;  // fell behind: re-anchor
-            } else {
-                [NSThread sleepForTimeInterval:_frameInterval];          // no PTS: fixed fallback
+            CMSampleBufferRef sb = [_output copyNextSampleBuffer];
+            if (!sb) {                                   // EOF: continue the timeline into next loop
+                _loopBase = _lastTimelinePTS + _frameInterval;
+                [_reader cancelReading]; _reader = nil; _output = nil;
+                continue;                                // openReader (reused asset) resumes decode
             }
+
+            CMTime pts = CMSampleBufferGetPresentationTimeStamp(sb);
+            double framePTS = CMTIME_IS_VALID(pts) ? CMTimeGetSeconds(pts) : _lastTimelinePTS + _frameInterval;
+            if (!CMTIME_IS_VALID(_clipFirstPTS)) _clipFirstPTS = CMTIME_IS_VALID(pts) ? pts : kCMTimeZero;
+            double clipOrigin = CMTimeGetSeconds(_clipFirstPTS);
+            double timeline = _loopBase + (framePTS - clipOrigin);
+            if (timeline < _lastTimelinePTS) timeline = _lastTimelinePTS + _frameInterval;  // guard
+            _lastTimelinePTS = timeline;
 
             CVImageBufferRef pb = CMSampleBufferGetImageBuffer(sb);
-            if (pb) {
-                CFRetain(pb);
-                os_unfair_lock_lock(&_frameLock);
-                CVPixelBufferRef old = _latestFrame;
-                _latestFrame = pb;
-                atomic_fetch_add_explicit(&_frameID, 1, memory_order_relaxed);
-                os_unfair_lock_unlock(&_frameLock);
-                if (old) CFRelease(old);
-            }
+            if (pb) [self pushFrame:pb time:timeline];
             CFRelease(sb);
+
+            // Pace production to stay ~kLeadSeconds ahead of the playhead (once anchored). Keeps the
+            // ring populated around the playhead without reading the whole file at once.
+            if ([self anchorUptime:&au pts:&ap]) {
+                double target = au + (timeline - ap) - kLeadSeconds;
+                double now = NSProcessInfo.processInfo.systemUptime;
+                double delay = target - now;
+                if (delay > 0) [NSThread sleepForTimeInterval:delay];
+            }
         }
     }
     NSLog(@"[vcam-msd] decoder loop exiting");
