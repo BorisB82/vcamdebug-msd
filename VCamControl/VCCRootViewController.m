@@ -190,7 +190,7 @@ static NSString *const kNDIStatsFile = @"/var/mobile/Media/DCIM/vcam_ndi_stats.t
 
 - (void)tapImportPhotos { [self importRecordings:YES]; }
 
-#pragma mark - Camera-roll import (merge each recording session into one file)
+#pragma mark - Camera-roll import (keep the longest segment of each recording session)
 
 static NSString *const kMergedTag = @"_merged";
 
@@ -231,8 +231,8 @@ static NSString *const kMergedTag = @"_merged";
     return n;
 }
 
-// Merge each recording session's clips (lossless HEVC passthrough) into one file and import that
-// single file into the camera roll; silent on auto-runs. Skipped while recording.
+// For each recording session, keep only its longest segment, import that one clip to the camera
+// roll, and discard the shorter segments; silent on auto-runs. Skipped while recording.
 - (void)importRecordings:(BOOL)announce {
     if (VCCRecIsRecording()) {
         if (announce) [self alert:@"Recording in progress" message:@"Stop recording before importing."];
@@ -246,7 +246,7 @@ static NSString *const kMergedTag = @"_merged";
 
     PHAuthorizationStatus st = [PHPhotoLibrary authorizationStatusForAccessLevel:PHAccessLevelAddOnly];
     void (^go)(void) = ^{
-        for (NSString *ts in pending) [self mergeAndImportSession:ts clips:sessions[ts] announce:announce];
+        for (NSString *ts in pending) [self importSession:ts clips:sessions[ts] announce:announce];
     };
     if (st == PHAuthorizationStatusAuthorized) { go(); return; }
     [PHPhotoLibrary requestAuthorizationForAccessLevel:PHAccessLevelAddOnly handler:^(PHAuthorizationStatus s2) {
@@ -258,72 +258,32 @@ static NSString *const kMergedTag = @"_merged";
     }];
 }
 
-- (void)mergeAndImportSession:(NSString *)ts clips:(NSArray<NSString *> *)clips announce:(BOOL)announce {
+- (void)importSession:(NSString *)ts clips:(NSArray<NSString *> *)clips announce:(BOOL)announce {
     NSMutableArray<NSURL *> *urls = [NSMutableArray array];
     for (NSString *f in clips) [urls addObject:[NSURL fileURLWithPath:[kRecDir stringByAppendingPathComponent:f]]];
+    if (urls.count == 0) { [self markSessionImported:ts]; return; }
 
-    // Single clip: nothing to merge — import the file as-is and keep it.
-    if (urls.count == 1) {
-        [self importURL:urls.firstObject success:^{
-            [self markSessionImported:ts];
-            if (announce) [self flash:@"Imported to camera roll"];
-            [self updateStatusLabel];
-        } fail:^(NSError *e) { if (announce) [self alert:@"Import failed" message:e.localizedDescription]; }];
-        return;
-    }
-
-    [self mergeURLs:urls session:ts completion:^(NSURL *mergedURL, NSError *mergeErr) {
-        if (mergedURL) {
-            [self importURL:mergedURL success:^{
-                for (NSURL *u in urls) [NSFileManager.defaultManager removeItemAtURL:u error:nil]; // keep only the merged file
-                [self markSessionImported:ts];
-                if (announce) [self flash:@"Merged + imported to camera roll"];
-                [self updateStatusLabel];
-            } fail:^(NSError *e) { if (announce) [self alert:@"Import failed" message:e.localizedDescription]; }];
-        } else {
-            // Passthrough merge failed (e.g. a session mixed resolutions) → import the pieces individually.
-            for (NSURL *u in urls) [self importURL:u success:nil fail:nil];
-            [self markSessionImported:ts];
-            if (announce) [self flash:@"Imported (unmerged — mixed sizes)"];
-            [self updateStatusLabel];
-        }
-    }];
-}
-
-// Lossless concatenation of same-codec/same-size HEVC clips via a passthrough export.
-- (void)mergeURLs:(NSArray<NSURL *> *)urls session:(NSString *)ts
-       completion:(void (^)(NSURL *mergedURL, NSError *err))completion {
-    AVMutableComposition *comp = [AVMutableComposition composition];
-    AVMutableCompositionTrack *track =
-        [comp addMutableTrackWithMediaType:AVMediaTypeVideo preferredTrackID:kCMPersistentTrackID_Invalid];
-    CMTime cursor = kCMTimeZero;
-    BOOL any = NO;
+    // A session split into geometry segments becomes one clean, single-resolution clip by keeping
+    // only its longest segment — which loops smoothly — instead of stitching segments of different
+    // sizes into a file that hitches at every boundary. The chosen clip stays in DCIM so it can be
+    // selected as the loop source; the shorter segments are discarded. Durations are read
+    // synchronously here (short local files), falling back to the first clip if unavailable.
+    NSURL *best = urls.firstObject;
+    double bestDur = -1.0;
     for (NSURL *u in urls) {
-        AVURLAsset *asset = [AVURLAsset URLAssetWithURL:u options:nil];
-        AVAssetTrack *vt = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
-        if (!vt) continue;
-        if ([track insertTimeRange:CMTimeRangeMake(kCMTimeZero, asset.duration) ofTrack:vt atTime:cursor error:nil]) {
-            if (!any) track.preferredTransform = vt.preferredTransform;
-            cursor = CMTimeAdd(cursor, asset.duration);
-            any = YES;
-        }
+        double d = CMTimeGetSeconds([AVURLAsset URLAssetWithURL:u options:nil].duration);
+        if (d > bestDur) { bestDur = d; best = u; }
     }
-    if (!any) { completion(nil, nil); return; }
 
-    NSURL *outURL = [NSURL fileURLWithPath:[kRecDir stringByAppendingPathComponent:
-                     [NSString stringWithFormat:@"vcam_%@%@.mov", ts, kMergedTag]]];
-    [NSFileManager.defaultManager removeItemAtURL:outURL error:nil];
-
-    AVAssetExportSession *ex = [[AVAssetExportSession alloc] initWithAsset:comp
-                                                               presetName:AVAssetExportPresetPassthrough];
-    if (!ex) { completion(nil, nil); return; }
-    ex.outputURL = outURL;
-    ex.outputFileType = AVFileTypeQuickTimeMovie;
-    [ex exportAsynchronouslyWithCompletionHandler:^{
-        dispatch_async(dispatch_get_main_queue(), ^{
-            completion(ex.status == AVAssetExportSessionStatusCompleted ? outURL : nil, ex.error);
-        });
-    }];
+    BOOL hadExtras = (urls.count > 1);
+    [self importURL:best success:^{
+        for (NSURL *u in urls) if (![u isEqual:best])
+            [NSFileManager.defaultManager removeItemAtURL:u error:nil];   // discard shorter segments
+        [self markSessionImported:ts];
+        if (announce) [self flash:hadExtras ? @"Imported longest segment to camera roll"
+                                            : @"Imported to camera roll"];
+        [self updateStatusLabel];
+    } fail:^(NSError *e) { if (announce) [self alert:@"Import failed" message:e.localizedDescription]; }];
 }
 
 - (void)importURL:(NSURL *)url success:(void (^)(void))success fail:(void (^)(NSError *))fail {
