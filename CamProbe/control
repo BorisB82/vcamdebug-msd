@@ -1,6 +1,6 @@
 Package: com.borisb.camprobe
 Name: Cam Probe
-Version: 1.0.0
+Version: 1.0.1
 Architecture: iphoneos-arm64
 Depends: firmware (>= 15.0)
 Description: Camera-consumer frame-cadence probe: live fps / jitter / dup / drop / stutter monitor with one-click logs, at selectable capture formats. Measures what a real app receives (incl. the injected vcamdebug feed).

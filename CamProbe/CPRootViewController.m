@@ -4,8 +4,13 @@
 //
 // Live: current fps (color-coded) + windowed average, an inter-frame-interval sparkline (hitches =
 // spikes), and counters for dup/stalled frames (PTS not advancing = the resample beat), dropped
-// frames, stutters, freezes and geometry/format changes. Everything is also appended ~1/sec to
-// /var/mobile/Media/DCIM/vcam_camprobe_log.txt (Filza/Files accessible — the "one click" log).
+// frames, stutters, freezes and geometry/format changes. Everything is also appended ~1/sec to the
+// app's Documents (visible in Files → On My iPhone → CamProbe, and via the Share button).
+//
+// This is a NORMAL sandboxed app on purpose: a no-container/platform app bypasses TCC, which makes
+// authorizationStatus report "authorized" while mediaserverd silently refuses to stream frames to a
+// client it can't attribute (symptom: the capture delegate never fires, frames stay 0). Sandboxed =
+// a real camera grant = real frames.
 
 #import "CPRootViewController.h"
 #import <AVFoundation/AVFoundation.h>
@@ -16,7 +21,6 @@
 #import <limits.h>
 #import <string.h>
 
-static NSString *const kLogPath = @"/var/mobile/Media/DCIM/vcam_camprobe_log.txt";
 #define CP_RING 180   // ~6s at 30fps: feeds the sparkline + windowed fps/jitter
 
 static NSString *FourCCStr(OSType f) {
@@ -121,6 +125,7 @@ typedef struct {
     NSTimer *_uiTimer;
     double _lastLogTime;
     NSMutableArray<NSString *> *_log;
+    NSString *_logPath;
 }
 
 - (void)viewDidLoad {
@@ -132,6 +137,8 @@ typedef struct {
     _pixFmt = kCVPixelFormatType_32BGRA;
     _targetFps = 30;
     _log = [NSMutableArray array];
+    _logPath = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject
+                    stringByAppendingPathComponent:@"camprobe_log.txt"];
 
     [self buildUI];
 
@@ -145,7 +152,10 @@ typedef struct {
     [self requestCameraThen:^{ [self setupSession]; }];
 }
 
-- (void)dealloc { [_session stopRunning]; [_uiTimer invalidate]; }
+- (void)dealloc {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+    [_session stopRunning]; [_uiTimer invalidate];
+}
 
 #pragma mark UI
 
@@ -277,6 +287,9 @@ typedef struct {
     _input = [AVCaptureDeviceInput deviceInputWithDevice:_device error:&err];
     if (!_input) { _statLabel.text = [NSString stringWithFormat:@"Input error: %@", err.localizedDescription]; return; }
     [_session beginConfiguration];
+    // InputPriority lets our chosen activeFormat stand instead of being overridden by a preset.
+    if ([_session canSetSessionPreset:AVCaptureSessionPresetInputPriority])
+        _session.sessionPreset = AVCaptureSessionPresetInputPriority;
     if ([_session canAddInput:_input]) [_session addInput:_input];
 
     _output = [AVCaptureVideoDataOutput new];
@@ -287,15 +300,40 @@ typedef struct {
 
     _preview.previewLayer.session = _session;
 
+    NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+    [nc addObserver:self selector:@selector(sessionRuntimeError:) name:AVCaptureSessionRuntimeErrorNotification object:_session];
+    [nc addObserver:self selector:@selector(sessionInterrupted:)  name:AVCaptureSessionWasInterruptedNotification object:_session];
+    [nc addObserver:self selector:@selector(sessionInterruptEnded:) name:AVCaptureSessionInterruptionEndedNotification object:_session];
+
     [self applyFormat];
     [self applyPixelFormat];
     [self resetMetrics];
 
-    [_session startRunning];
+    dispatch_async(_camQueue, ^{ [self->_session startRunning]; });
 
     _uiTimer = [NSTimer scheduledTimerWithTimeInterval:0.1 target:self selector:@selector(uiTick)
                                               userInfo:nil repeats:YES];
+
+    // If nothing arrives within a few seconds, record why (auth + running state) to the log.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        os_unfair_lock_lock(&self->_lock); uint64_t fr = self->_m.frames; os_unfair_lock_unlock(&self->_lock);
+        if (fr == 0) {
+            AVAuthorizationStatus a = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
+            [self logLine:[NSString stringWithFormat:@"! no frames after 3s — authStatus=%ld running=%d",
+                           (long)a, self->_session.isRunning]];
+        }
+    });
 }
+
+- (void)sessionRuntimeError:(NSNotification *)n {
+    NSError *e = n.userInfo[AVCaptureSessionErrorKey];
+    [self logLine:[NSString stringWithFormat:@"! session runtime error: %@", e.localizedDescription ?: @"?"]];
+    dispatch_async(_camQueue, ^{ if (!self->_session.isRunning) [self->_session startRunning]; });
+}
+- (void)sessionInterrupted:(NSNotification *)n {
+    [self logLine:[NSString stringWithFormat:@"! session interrupted (reason=%@)", n.userInfo[AVCaptureSessionInterruptionReasonKey]]];
+}
+- (void)sessionInterruptEnded:(NSNotification *)n { [self logLine:@"# session interruption ended"]; }
 
 - (NSInteger)indexOfFormatClosestToWidth:(int)w height:(int)h {
     NSInteger best = 0; long bestDelta = LONG_MAX; long want = (long)w * h;
@@ -458,7 +496,7 @@ typedef struct {
     double elapsed = m.sessionStart ? (CACurrentMediaTime() - m.sessionStart) : 0;
     _statLabel.text = [NSString stringWithFormat:
         @"frames %llu   dups %llu   drops %llu\nstutters %llu   freezes %llu   geom-changes %llu\n"
-        @"interval  mean %.1f  min %.1f  max %.1f ms   (jitter max-min %.1f)\nelapsed %.0fs   log: DCIM/vcam_camprobe_log.txt",
+        @"interval  mean %.1f  min %.1f  max %.1f ms   (jitter max-min %.1f)\nelapsed %.0fs   log: Files → CamProbe (or Share ↗)",
         m.frames, m.dups, m.drops, m.stutters, m.freezes, m.geomChanges,
         mean, n ? mn : 0, mx, n ? (mx - mn) : 0, elapsed];
 
@@ -482,12 +520,12 @@ typedef struct {
     [_log addObject:stamped];
     if (_log.count > 4000) [_log removeObjectsInRange:NSMakeRange(0, _log.count - 4000)];
     NSString *blob = [@"=== Cam Probe log ===\n" stringByAppendingString:[_log componentsJoinedByString:@"\n"]];
-    [blob writeToFile:kLogPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    [blob writeToFile:_logPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
 }
 
 - (void)shareLog {
-    NSURL *u = [NSURL fileURLWithPath:kLogPath];
-    if (![NSFileManager.defaultManager fileExistsAtPath:kLogPath]) { [self logLine:@"# (manual flush)"]; }
+    if (![NSFileManager.defaultManager fileExistsAtPath:_logPath]) { [self logLine:@"# (manual flush)"]; }
+    NSURL *u = [NSURL fileURLWithPath:_logPath];
     UIActivityViewController *av = [[UIActivityViewController alloc] initWithActivityItems:@[u] applicationActivities:nil];
     av.popoverPresentationController.barButtonItem = self.navigationItem.rightBarButtonItem;
     [self presentViewController:av animated:YES completion:nil];
