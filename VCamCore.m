@@ -83,6 +83,7 @@ static inline BOOL vcam_isLossyDestination(OSType fmt) {
     uint64_t _lastSrcIDSnap;       // for the selection/content rate (latestFrameID delta)
     uint64_t _lastDecodeSnap;      // for the true decode rate (LocalVideoPlayer.decodeCount)
     uint64_t _lastUnderrunSnap;    // for ring-underrun rate
+    uint64_t _lastCiSnap;          // for the CoreImage-fallback render rate
 
     dispatch_source_t _statsTimer;
     NSMutableArray<NSString *> *_logLines;   // rolling 1s time-series written to kVCamLogFile
@@ -257,7 +258,9 @@ static inline BOOL vcam_isLossyDestination(OSType fmt) {
     uint64_t decNow = lp ? [lp decodeCount] : 0;
     uint64_t urNow  = lp ? [lp underrunCount] : 0;
     int ringFill = lp ? [lp ringFill] : 0;
-    double emitFps = 0.0, renderFps = 0.0, srcFps = 0.0, decodeFps = 0.0, underrunPerSec = 0.0;
+    uint64_t ciNow = [_gpuProcessor ciTotal];
+    int rotDeg = [_gpuProcessor rotationDegrees];
+    double emitFps = 0.0, renderFps = 0.0, srcFps = 0.0, decodeFps = 0.0, underrunPerSec = 0.0, ciFps = 0.0;
     if (_lastDumpUptime > 0.0) {
         double dt = upNow - _lastDumpUptime;
         if (dt > 0.0) {
@@ -266,10 +269,11 @@ static inline BOOL vcam_isLossyDestination(OSType fmt) {
             srcFps    = (double)(srcIDNow - _lastSrcIDSnap) / dt;    // distinct frames SELECTED/sec (post-ring)
             decodeFps = (double)(decNow - _lastDecodeSnap) / dt;     // frames DECODED into the ring/sec
             underrunPerSec = (double)(urNow - _lastUnderrunSnap) / dt;
+            ciFps     = (double)(ciNow - _lastCiSnap) / dt;          // slow CoreImage renders/sec
         }
     }
     _lastDumpUptime = upNow; _lastHitSnap = hitNow; _lastRebuildSnap = cacheRebuilds;
-    _lastSrcIDSnap = srcIDNow; _lastDecodeSnap = decNow; _lastUnderrunSnap = urNow;
+    _lastSrcIDSnap = srcIDNow; _lastDecodeSnap = decNow; _lastUnderrunSnap = urNow; _lastCiSnap = ciNow;
 
     NSMutableString *s = [NSMutableString stringWithCapacity:1024];
     [s appendFormat:@"=== vcam-msd stats @ %@ ===\n",
@@ -341,11 +345,11 @@ static inline BOOL vcam_isLossyDestination(OSType fmt) {
     // (not a point-in-time snapshot). decodeFps vs contentFps localizes decode- vs render-bound.
     if (atomic_load(&_enabled)) {
         NSString *line = [NSString stringWithFormat:
-            @"%@  %@ %ux%u '%s'  decodeFps=%.1f contentFps=%.1f renderFps=%.1f emitFps=%.1f  ring=%d ur/s=%.1f rndUs=%.0f",
+            @"%@  %@ %ux%u '%s'  decodeFps=%.1f contentFps=%.1f renderFps=%.1f emitFps=%.1f  ring=%d ur/s=%.1f rndUs=%.0f  rot=%d° ciFps=%.0f",
             [NSDateFormatter localizedStringFromDate:NSDate.date dateStyle:NSDateFormatterNoStyle
                                            timeStyle:NSDateFormatterMediumStyle],
             _ndiMode ? @"ndi" : @"file", w, h, fcc,
-            decodeFps, srcFps, renderFps, emitFps, ringFill, underrunPerSec, rebuildMeanUs];
+            decodeFps, srcFps, renderFps, emitFps, ringFill, underrunPerSec, rebuildMeanUs, rotDeg, ciFps];
         [_logLines addObject:line];
         if (_logLines.count > 3000) [_logLines removeObjectsInRange:NSMakeRange(0, _logLines.count - 3000)];
         NSString *blob = [@"=== vcam-msd rolling log (1 line/sec; decodeFps=into ring, contentFps=distinct selected) ===\n"

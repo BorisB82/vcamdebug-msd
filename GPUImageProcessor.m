@@ -25,6 +25,17 @@
 // interval and the pump fell behind. ~22ms leaves headroom for the camera pipeline + the copy.
 static const double kVCamRenderBudgetSec = 0.022;
 
+// Map degrees to a VTPixelTransfer rotation constant (iOS 16+). Lets the hardware pixel-transfer do
+// the rotation, so a rotated feed stays on the fast ~1-2ms path instead of the ~14ms CoreImage one.
+static CFStringRef VCamVTRotation(int deg) {
+    switch (((deg % 360) + 360) % 360) {
+        case 90:  return kVTRotation_90;
+        case 180: return kVTRotation_180;
+        case 270: return kVTRotation_270;
+        default:  return kVTRotation_0;
+    }
+}
+
 static BOOL vcam_cpuCopyPixelBuffer(CVPixelBufferRef src, CVPixelBufferRef dst) {
     if (CVPixelBufferLockBaseAddress(src, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) return NO;
     if (CVPixelBufferLockBaseAddress(dst, 0) != kCVReturnSuccess) {
@@ -61,6 +72,8 @@ static BOOL vcam_cpuCopyPixelBuffer(CVPixelBufferRef src, CVPixelBufferRef dst) 
     double lastSeen;            // uptime of last emit touch (to retire dead geometries)
     uint64_t emits;             // how many times the emit path asked for this geometry
     uint64_t renders;           // how many times we GPU-rendered it
+    uint64_t vtOk;              // renders via the fast VT path
+    uint64_t ciFb;              // renders via the slow CoreImage fallback (VT couldn't do it)
 }
 @end
 @implementation VCamGeom
@@ -72,11 +85,13 @@ static BOOL vcam_cpuCopyPixelBuffer(CVPixelBufferRef src, CVPixelBufferRef dst) 
     CIContext *_ci;
     CGColorSpaceRef _cs;
     VTPixelTransferSessionRef _vt;   // hw scale+convert; created lazily, used only on _renderQueue
+    int _vtRot;                      // rotation currently applied to _vt (-1 = none applied yet)
     os_unfair_lock _lock;
     NSMutableDictionary<NSString *, VCamGeom *> *_geoms;
     mach_timebase_info_data_t _tb;
 
     _Atomic int _rotation;
+    _Atomic uint64_t _vtOkTotal, _ciTotal;   // fast-path vs CoreImage-fallback render totals
     _Atomic uint64_t _renderCount, _renderTotalNs, _renderMaxNs, _hitCount, _failCount;
     _Atomic uint64_t _renderPasses;     // source frames that rendered >=1 geometry
     _Atomic uint64_t _maxGeomsPerPass;  // peak geometries rendered in one source frame
@@ -86,6 +101,7 @@ static BOOL vcam_cpuCopyPixelBuffer(CVPixelBufferRef src, CVPixelBufferRef dst) 
 - (instancetype)init {
     if ((self = [super init])) {
         mach_timebase_info(&_tb);
+        _vtRot = -1;
         _lock = OS_UNFAIR_LOCK_INIT;
         _geoms = [NSMutableDictionary new];
         _cs = CGColorSpaceCreateDeviceRGB();
@@ -170,17 +186,26 @@ static BOOL vcam_cpuCopyPixelBuffer(CVPixelBufferRef src, CVPixelBufferRef dst) 
     if (!buf) return NO;
 
     uint64_t r0 = mach_absolute_time();
-    BOOL ok = NO;
+    BOOL ok = NO, usedVT = NO;
     int rot = atomic_load_explicit(&_rotation, memory_order_relaxed);
-    if (rot == 0) {   // VT does scale + RGB->YUV; rotation needs the CoreImage path
-        VTPixelTransferSessionRef s = [self vtSession];
-        if (s) ok = (VTPixelTransferSessionTransferImage(s, src, buf) == noErr);
+    VTPixelTransferSessionRef s = [self vtSession];
+    if (s) {
+        // VT does scale + convert + (on iOS 16) rotation — all on the fast path. Apply the rotation
+        // property when it changes; if the hardware rejects it, _vtRot stays stale and we skip VT
+        // for rotated frames so CoreImage keeps orientation correct.
+        if (_vtRot != rot) {
+            OSStatus rs = VTSessionSetProperty(s, kVTPixelTransferPropertyKey_Rotation, VCamVTRotation(rot));
+            if (rs == noErr) _vtRot = rot;
+        }
+        if (_vtRot == rot) { ok = (VTPixelTransferSessionTransferImage(s, src, buf) == noErr); usedVT = ok; }
     }
-    if (!ok) {         // rotation, VT unavailable, or an exotic dst format VT rejected
+    if (!ok) {         // rotation VT can't do, or a dst format VT rejected -> CoreImage
         CIImage *srcImg = [CIImage imageWithCVPixelBuffer:src];
         if (srcImg) ok = [self renderImage:srcImg into:buf w:w h:h];
     }
     if (!ok) { atomic_fetch_add_explicit(&_failCount, 1, memory_order_relaxed); return NO; }
+    if (usedVT) atomic_fetch_add_explicit(&_vtOkTotal, 1, memory_order_relaxed);
+    else        atomic_fetch_add_explicit(&_ciTotal, 1, memory_order_relaxed);
 
     uint64_t dt = (mach_absolute_time() - r0) * _tb.numer / _tb.denom;
     atomic_fetch_add_explicit(&_renderCount, 1, memory_order_relaxed);
@@ -191,6 +216,7 @@ static BOOL vcam_cpuCopyPixelBuffer(CVPixelBufferRef src, CVPixelBufferRef dst) 
 
     os_unfair_lock_lock(&_lock);
     g->ready = buf; g->readySrcID = srcID; g->renders++;
+    if (usedVT) g->vtOk++; else g->ciFb++;
     g->poolIdx = (idx + 1) % VCAM_GEOM_POOL;   // next render uses a different slot
     os_unfair_lock_unlock(&_lock);
     return YES;
@@ -257,19 +283,27 @@ static BOOL vcam_cpuCopyPixelBuffer(CVPixelBufferRef src, CVPixelBufferRef dst) 
     uint64_t renders = atomic_load_explicit(&_renderCount, memory_order_relaxed);
     double perFrame = passes ? (double)renders / passes : 0.0;
     NSMutableString *s = [NSMutableString stringWithFormat:
-        @"--- render concurrency ---\nsourceFramesRendered=%llu geomsPerFrame avg=%.2f max=%llu\n"
-        @"--- dst geometries seen ---\n",
-        passes, perFrame, atomic_load_explicit(&_maxGeomsPerPass, memory_order_relaxed)];
+        @"--- render concurrency (rotation=%d°) ---\nsourceFramesRendered=%llu geomsPerFrame avg=%.2f max=%llu\n"
+        @"renderPath totals: VT(fast)=%llu  CoreImage(slow)=%llu\n"
+        @"--- dst geometries seen (vt=fast path, ci=slow CoreImage) ---\n",
+        atomic_load_explicit(&_rotation, memory_order_relaxed),
+        passes, perFrame, atomic_load_explicit(&_maxGeomsPerPass, memory_order_relaxed),
+        atomic_load_explicit(&_vtOkTotal, memory_order_relaxed),
+        atomic_load_explicit(&_ciTotal, memory_order_relaxed)];
     os_unfair_lock_lock(&_lock);
     [_geoms enumerateKeysAndObjectsUsingBlock:^(NSString *k, VCamGeom *g, BOOL *stop) {
         char fcc[5] = {0};
         fcc[0]=(g->fmt>>24)&0xff; fcc[1]=(g->fmt>>16)&0xff; fcc[2]=(g->fmt>>8)&0xff; fcc[3]=g->fmt&0xff;
-        [s appendFormat:@"%zux%zu '%s': emits=%llu renders=%llu\n",
-            g->w, g->h, fcc, g->emits, g->renders];
+        [s appendFormat:@"%zux%zu '%s': emits=%llu renders=%llu  vt=%llu ci=%llu\n",
+            g->w, g->h, fcc, g->emits, g->renders, g->vtOk, g->ciFb];
     }];
     os_unfair_lock_unlock(&_lock);
     return s;
 }
+
+- (uint64_t)vtOkTotal     { return atomic_load_explicit(&_vtOkTotal, memory_order_relaxed); }
+- (uint64_t)ciTotal       { return atomic_load_explicit(&_ciTotal, memory_order_relaxed); }
+- (int)rotationDegrees    { return atomic_load_explicit(&_rotation, memory_order_relaxed); }
 
 - (BOOL)copyLatestInto:(CVPixelBufferRef)dst {
     if (!dst) return NO;

@@ -31,6 +31,10 @@ NS_ASSUME_NONNULL_BEGIN
 - (uint64_t)cacheRebuildTotalNs;
 - (int)lastFailStatus;   // last non-noErr VTPixelTransfer status (0 = none)
 
+- (uint64_t)vtOkTotal;   // renders via the fast VT path
+- (uint64_t)ciTotal;     // renders via the slow CoreImage fallback
+- (int)rotationDegrees;  // current rotation applied to renders
+
 @end
 
 NS_ASSUME_NONNULL_END
