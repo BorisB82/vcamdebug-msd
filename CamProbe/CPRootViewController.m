@@ -2,10 +2,12 @@
 // actually receives. When vcamdebug is injecting (at mediaserverd, below every consumer), this app
 // sees the injected feed, so its numbers are the ground truth for the stutter we've been chasing.
 //
-// Live: current fps (color-coded) + windowed average, an inter-frame-interval sparkline (hitches =
-// spikes), and counters for dup/stalled frames (PTS not advancing = the resample beat), dropped
-// frames, stutters, freezes and geometry/format changes. Everything is also appended ~1/sec to the
-// app's Documents (visible in Files → On My iPhone → CamProbe, and via the Share button).
+// Headline is CONTENT fps — distinct images/sec, found by hashing each frame's pixels — shown next
+// to DELIVERY fps (buffers/sec). When content << delivery, the camera is handing out fresh buffers
+// at 30fps but the image inside only changes ~15x/sec: the stutter is in the injected content's
+// advance rate, not frame delivery. Plus an inter-frame sparkline, dropped/dup counters, and
+// geometry/format changes. Everything is appended ~1/sec to the app's Documents (Files → On My
+// iPhone → CamProbe, and the Share button).
 //
 // This is a NORMAL sandboxed app on purpose: a no-container/platform app bypasses TCC, which makes
 // authorizationStatus report "authorized" while mediaserverd silently refuses to stream frames to a
@@ -28,6 +30,38 @@ static NSString *FourCCStr(OSType f) {
     char c[5] = { (char)(f>>24), (char)(f>>16), (char)(f>>8), (char)f, 0 };
     for (int i = 0; i < 4; i++) if (c[i] < 32 || c[i] > 126) return [NSString stringWithFormat:@"0x%08x", f];
     return [NSString stringWithUTF8String:c];
+}
+
+// Cheap content fingerprint: FNV-1a over ~8 evenly spaced rows of plane 0 (luma for YUV, BGRA for
+// BGRA), ~64 samples/row. Identical consecutive hashes = the SAME image was delivered twice, i.e.
+// the content did not advance even though a fresh buffer arrived. This is what separates "delivered
+// fps" (buffers/sec) from "content fps" (distinct images/sec) — the thing that actually looks like
+// stutter. (A real camera's sensor noise makes every frame differ, so its content fps == delivered.)
+static uint64_t HashPixelBuffer(CVPixelBufferRef pb) {
+    if (!pb) return 0;
+    if (CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) return 0;
+    const uint8_t *base; size_t bpr, hgt;
+    if (CVPixelBufferIsPlanar(pb)) {
+        base = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+        bpr  = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+        hgt  = CVPixelBufferGetHeightOfPlane(pb, 0);
+    } else {
+        base = CVPixelBufferGetBaseAddress(pb);
+        bpr  = CVPixelBufferGetBytesPerRow(pb);
+        hgt  = CVPixelBufferGetHeight(pb);
+    }
+    uint64_t h = 1469598103934665603ULL;   // FNV-1a offset
+    if (base && bpr && hgt) {
+        const int rows = 8;
+        size_t step = bpr > 64 ? bpr / 64 : 1;
+        for (int r = 0; r < rows; r++) {
+            size_t y = (size_t)((double)r / rows * hgt); if (y >= hgt) y = hgt - 1;
+            const uint8_t *row = base + y * bpr;
+            for (size_t x = 0; x < bpr; x += step) { h ^= row[x]; h *= 1099511628211ULL; }
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+    return h;
 }
 
 #pragma mark - preview view (its layer IS the capture preview)
@@ -91,7 +125,8 @@ typedef struct {
     int w, h; OSType fmt;
     BOOL geomDirty;
     double expectedMs;
-    double recent[CP_RING]; int rHead, rCount;
+    double recent[CP_RING]; uint8_t recentDistinct[CP_RING]; int rHead, rCount;
+    uint64_t lastHash, contentFrames;   // contentFrames = buffers whose image differed from the last
     double sessionStart;
 } CPMetrics;
 
@@ -436,12 +471,18 @@ typedef struct {
     OSType fmt = 0;
     CVPixelBufferRef pb = CMSampleBufferGetImageBuffer(sb);
     if (pb) fmt = CVPixelBufferGetPixelFormatType(pb);
+    uint64_t hash = HashPixelBuffer(pb);   // outside the lock (it locks the pixel buffer itself)
 
     os_unfair_lock_lock(&_lock);
     _m.frames++;
+    BOOL distinct = (hash != _m.lastHash);
+    _m.lastHash = hash;
+    if (distinct) _m.contentFrames++;
     if (_m.lastNow > 0) {
         double dMs = (now - _m.lastNow) * 1000.0;
-        _m.recent[_m.rHead] = dMs; _m.rHead = (_m.rHead + 1) % CP_RING;
+        int slot = _m.rHead;
+        _m.recent[slot] = dMs; _m.recentDistinct[slot] = distinct ? 1 : 0;
+        _m.rHead = (slot + 1) % CP_RING;
         if (_m.rCount < CP_RING) _m.rCount++;
         double exp = _m.expectedMs > 0 ? _m.expectedMs : 33.33;
         if (dMs > exp * 1.5) _m.stutters++;
@@ -464,50 +505,59 @@ typedef struct {
 #pragma mark UI tick (10 Hz)
 
 - (void)uiTick {
-    CPMetrics m; double ring[CP_RING]; int n, head;
+    CPMetrics m; double ring[CP_RING]; uint8_t rd[CP_RING]; int n, head;
     os_unfair_lock_lock(&_lock);
-    m = _m; memcpy(ring, _m.recent, sizeof(ring)); n = _m.rCount; head = _m.rHead;
+    m = _m; memcpy(ring, _m.recent, sizeof(ring)); memcpy(rd, _m.recentDistinct, sizeof(rd));
+    n = _m.rCount; head = _m.rHead;
     BOOL dirty = _m.geomDirty; _m.geomDirty = NO;
     os_unfair_lock_unlock(&_lock);
 
-    // Order the ring oldest→newest for the sparkline and compute window stats.
-    double ordered[CP_RING]; double sum = 0, mn = 1e9, mx = 0;
+    // Window stats: delivery (every buffer) vs content (buffers whose image actually changed).
+    double ordered[CP_RING]; double sum = 0, mn = 1e9, mx = 0; int distinctInWin = 0;
     for (int i = 0; i < n; i++) {
         int idx = (head - n + i + CP_RING) % CP_RING;
         double v = ring[idx]; ordered[i] = v;
         sum += v; if (v < mn) mn = v; if (v > mx) mx = v;
+        distinctInWin += rd[idx];
     }
     double mean = n > 0 ? sum / n : 0;
-    double winFps = mean > 0 ? 1000.0 / mean : 0;
-
-    _fpsLabel.text = n > 1 ? [NSString stringWithFormat:@"%.1f fps", winFps] : @"…";
+    double winFps = mean > 0 ? 1000.0 / mean : 0;                 // delivered buffers/sec
+    double windowSec = sum / 1000.0;
+    double contentFps = windowSec > 0 ? distinctInWin / windowSec : 0;  // distinct images/sec
     double exp = m.expectedMs > 0 ? m.expectedMs : 33.33;
+    double targetFps = 1000.0 / exp;
+
+    // Headline = CONTENT fps (what actually looks smooth or not), color-coded against the target.
+    _fpsLabel.text = n > 1 ? [NSString stringWithFormat:@"%.1f fps", contentFps] : @"…";
     UIColor *c = UIColor.systemGrayColor;
     if (n > 5) {
-        double targetFps = 1000.0 / exp;
-        c = (winFps >= targetFps * 0.95 && mx < exp * 1.6) ? UIColor.systemGreenColor
-          : (winFps >= targetFps * 0.8) ? UIColor.systemOrangeColor : UIColor.systemRedColor;
+        c = (contentFps >= targetFps * 0.95) ? UIColor.systemGreenColor
+          : (contentFps >= targetFps * 0.6) ? UIColor.systemOrangeColor : UIColor.systemRedColor;
     }
     _fpsLabel.textColor = c;
-    _fmtLabel.text = m.w ? [NSString stringWithFormat:@"%d×%d  %@   (target %.0f fps)", m.w, m.h, FourCCStr(m.fmt), 1000.0/exp] : @"waiting for frames…";
+    _fmtLabel.text = m.w ? [NSString stringWithFormat:@"content ·  delivered %.1f fps   %d×%d %@  (target %.0f)",
+                            winFps, m.w, m.h, FourCCStr(m.fmt), targetFps] : @"waiting for frames…";
 
+    // Sparkline shows DELIVERY intervals; repeated-content frames are marked so repeats are visible.
     [_spark setSamples:ordered count:n maxMs:MAX(mx, exp * 2) expectedMs:exp];
 
     double elapsed = m.sessionStart ? (CACurrentMediaTime() - m.sessionStart) : 0;
+    uint64_t repeats = m.frames > m.contentFrames ? m.frames - m.contentFrames : 0;
     _statLabel.text = [NSString stringWithFormat:
-        @"frames %llu   dups %llu   drops %llu\nstutters %llu   freezes %llu   geom-changes %llu\n"
-        @"interval  mean %.1f  min %.1f  max %.1f ms   (jitter max-min %.1f)\nelapsed %.0fs   log: Files → CamProbe (or Share ↗)",
-        m.frames, m.dups, m.drops, m.stutters, m.freezes, m.geomChanges,
-        mean, n ? mn : 0, mx, n ? (mx - mn) : 0, elapsed];
+        @"content %.1f fps  (distinct images)      delivered %.1f fps  (buffers)\n"
+        @"frames %llu   distinct %llu   repeats %llu   drops %llu\n"
+        @"deliver interval  mean %.1f  min %.1f  max %.1f ms   dups(PTS) %llu\n"
+        @"elapsed %.0fs   log: Files → CamProbe (or Share ↗)",
+        contentFps, winFps, m.frames, m.contentFrames, repeats, m.drops,
+        mean, n ? mn : 0, mx, m.dups, elapsed];
 
-    // ~1/sec: append a summary (and any geometry change) to the on-disk log.
     double t = CACurrentMediaTime();
     if (dirty) [self logLine:[NSString stringWithFormat:@"! geom/format change -> %d×%d %@", m.w, m.h, FourCCStr(m.fmt)]];
     if (t - _lastLogTime >= 1.0) {
         _lastLogTime = t;
         [self logLine:[NSString stringWithFormat:
-            @"t=%.0fs fps=%.1f mean=%.1fms max=%.1fms frames=%llu dups=%llu drops=%llu stut=%llu frz=%llu %d×%d %@",
-            elapsed, winFps, mean, mx, m.frames, m.dups, m.drops, m.stutters, m.freezes, m.w, m.h, FourCCStr(m.fmt)]];
+            @"t=%.0fs contentFps=%.1f deliverFps=%.1f mean=%.1fms max=%.1fms frames=%llu distinct=%llu repeats=%llu drops=%llu stut=%llu %d×%d %@",
+            elapsed, contentFps, winFps, mean, mx, m.frames, m.contentFrames, repeats, m.drops, m.stutters, m.w, m.h, FourCCStr(m.fmt)]];
     }
 }
 
