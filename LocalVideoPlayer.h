@@ -21,6 +21,11 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (uint64_t)latestFrameID;
 
+// Diagnostics for the decode-ahead ring (see .m).
+- (uint64_t)decodeCount;    // frames decoded + pushed since start (true decode throughput)
+- (uint64_t)underrunCount;  // times the playhead outran the newest decoded frame
+- (int)ringFill;            // frames currently buffered (0..ring size)
+
 @end
 
 NS_ASSUME_NONNULL_END

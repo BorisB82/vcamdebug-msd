@@ -1,7 +1,10 @@
 // Background video source with a time-based decode-ahead ring.
 //
-// A decode thread reads the clip to 32BGRA and fills a ring of frames, each tagged with a
-// presentation time on a MONOTONIC timeline that continues across loops (loop N's frames follow
+// A decode thread reads the clip to 420f (full-range biplanar YUV) and fills a ring of frames, each
+// tagged with a presentation time on a MONOTONIC timeline that continues across loops. 420f is far
+// cheaper to produce than 32BGRA and ~2.7x smaller per frame (so the ring pins ~50MB, not ~130MB,
+// inside mediaserverd); the GPU (VTPixelTransfer) does the final conversion downstream anyway. Loop
+// N's frames follow
 // loop N-1's with no gap). The decoder paces itself to realtime so it stays a small, bounded lead
 // ahead of playback.
 //
@@ -38,6 +41,9 @@ typedef struct {
     int _head;                       // index of next slot to write
     int _count;                      // valid frames in the ring (<= VP_RING)
     uint64_t _frameCounter;          // assigns VPFrame.no
+
+    _Atomic uint64_t _decodeCount;   // frames actually decoded + pushed (true decode throughput)
+    _Atomic uint64_t _underrunCount; // times the playhead outran the newest decoded frame
 
     BOOL _running;
     AVAssetReader *_reader;
@@ -124,7 +130,7 @@ typedef struct {
     _reader = [[AVAssetReader alloc] initWithAsset:_asset error:&err];
     if (!_reader || err) { NSLog(@"[vcam-msd] AVAssetReader create failed: %@", err); return NO; }
     NSDictionary *settings = @{
-        (NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+        (NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange),
         (NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
     };
     _output = [[AVAssetReaderTrackOutput alloc] initWithTrack:_track outputSettings:settings];
@@ -149,6 +155,7 @@ typedef struct {
     _head = (_head + 1) % VP_RING;
     if (_count < VP_RING) _count++;
     os_unfair_lock_unlock(&_lock);
+    atomic_fetch_add_explicit(&_decodeCount, 1, memory_order_relaxed);
 }
 
 // Caller holds _lock. Returns the ring index whose frame should be shown at `now`, or -1 if empty.
@@ -163,6 +170,7 @@ typedef struct {
     int newest = (_head - 1 + VP_RING) % VP_RING;
     if (playhead > _ring[newest].t + 0.5) {          // decoder underran badly -> resync to newest
         _startUptime = now; _startPTS = _ring[newest].t;
+        atomic_fetch_add_explicit(&_underrunCount, 1, memory_order_relaxed);
         return newest;
     }
     // Frames are in increasing time order from tail..newest; pick the latest with t <= playhead.
@@ -192,6 +200,12 @@ typedef struct {
     os_unfair_lock_unlock(&_lock);
     return no;
 }
+
+// Diagnostics: true decode throughput, ring occupancy, and underrun count. These separate "decoder
+// can't fill the ring" (decodeCount/sec < source fps) from "content not advancing for another reason".
+- (uint64_t)decodeCount   { return atomic_load_explicit(&_decodeCount, memory_order_relaxed); }
+- (uint64_t)underrunCount { return atomic_load_explicit(&_underrunCount, memory_order_relaxed); }
+- (int)ringFill { os_unfair_lock_lock(&_lock); int c = _count; os_unfair_lock_unlock(&_lock); return c; }
 
 // Read the shared anchor (set by the consumer on first use). Returns NO until playback has started.
 - (BOOL)anchorUptime:(double *)u pts:(double *)p {
