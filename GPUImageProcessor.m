@@ -25,17 +25,6 @@
 // interval and the pump fell behind. ~22ms leaves headroom for the camera pipeline + the copy.
 static const double kVCamRenderBudgetSec = 0.022;
 
-// Map degrees to a VTPixelTransfer rotation constant (iOS 16+). Lets the hardware pixel-transfer do
-// the rotation, so a rotated feed stays on the fast ~1-2ms path instead of the ~14ms CoreImage one.
-static CFStringRef VCamVTRotation(int deg) {
-    switch (((deg % 360) + 360) % 360) {
-        case 90:  return kVTRotation_90;
-        case 180: return kVTRotation_180;
-        case 270: return kVTRotation_270;
-        default:  return kVTRotation_0;
-    }
-}
-
 static BOOL vcam_cpuCopyPixelBuffer(CVPixelBufferRef src, CVPixelBufferRef dst) {
     if (CVPixelBufferLockBaseAddress(src, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) return NO;
     if (CVPixelBufferLockBaseAddress(dst, 0) != kCVReturnSuccess) {
@@ -85,7 +74,6 @@ static BOOL vcam_cpuCopyPixelBuffer(CVPixelBufferRef src, CVPixelBufferRef dst) 
     CIContext *_ci;
     CGColorSpaceRef _cs;
     VTPixelTransferSessionRef _vt;   // hw scale+convert; created lazily, used only on _renderQueue
-    int _vtRot;                      // rotation currently applied to _vt (-1 = none applied yet)
     os_unfair_lock _lock;
     NSMutableDictionary<NSString *, VCamGeom *> *_geoms;
     mach_timebase_info_data_t _tb;
@@ -101,7 +89,6 @@ static BOOL vcam_cpuCopyPixelBuffer(CVPixelBufferRef src, CVPixelBufferRef dst) 
 - (instancetype)init {
     if ((self = [super init])) {
         mach_timebase_info(&_tb);
-        _vtRot = -1;
         _lock = OS_UNFAIR_LOCK_INIT;
         _geoms = [NSMutableDictionary new];
         _cs = CGColorSpaceCreateDeviceRGB();
@@ -188,18 +175,11 @@ static BOOL vcam_cpuCopyPixelBuffer(CVPixelBufferRef src, CVPixelBufferRef dst) 
     uint64_t r0 = mach_absolute_time();
     BOOL ok = NO, usedVT = NO;
     int rot = atomic_load_explicit(&_rotation, memory_order_relaxed);
-    VTPixelTransferSessionRef s = [self vtSession];
-    if (s) {
-        // VT does scale + convert + (on iOS 16) rotation — all on the fast path. Apply the rotation
-        // property when it changes; if the hardware rejects it, _vtRot stays stale and we skip VT
-        // for rotated frames so CoreImage keeps orientation correct.
-        if (_vtRot != rot) {
-            OSStatus rs = VTSessionSetProperty(s, kVTPixelTransferPropertyKey_Rotation, VCamVTRotation(rot));
-            if (rs == noErr) _vtRot = rot;
-        }
-        if (_vtRot == rot) { ok = (VTPixelTransferSessionTransferImage(s, src, buf) == noErr); usedVT = ok; }
+    if (rot == 0) {   // VTPixelTransfer does scale+convert (fast); it does NOT rotate
+        VTPixelTransferSessionRef s = [self vtSession];
+        if (s) { ok = (VTPixelTransferSessionTransferImage(s, src, buf) == noErr); usedVT = ok; }
     }
-    if (!ok) {         // rotation VT can't do, or a dst format VT rejected -> CoreImage
+    if (!ok) {         // rotation, or a dst format VT rejected -> slow CoreImage path
         CIImage *srcImg = [CIImage imageWithCVPixelBuffer:src];
         if (srcImg) ok = [self renderImage:srcImg into:buf w:w h:h];
     }
