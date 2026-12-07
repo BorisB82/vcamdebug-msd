@@ -15,7 +15,9 @@ on:
 
 jobs:
   build:
-    runs-on: macos-15
+    # Intel runner: the Theos build cross-compiles for iphoneos-arm64 regardless of host arch,
+    # so the .deb is identical, and the macos-13 pool queues far faster than arm64 (macos-15).
+    runs-on: macos-13
     steps:
       - name: Checkout
         uses: actions/checkout@v4
