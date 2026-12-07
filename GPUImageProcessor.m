@@ -63,6 +63,7 @@ static BOOL vcam_cpuCopyPixelBuffer(CVPixelBufferRef src, CVPixelBufferRef dst) 
     uint64_t renders;           // how many times we GPU-rendered it
     uint64_t vtOk;              // renders via the fast VT path
     uint64_t ciFb;              // renders via the slow CoreImage fallback (VT couldn't do it)
+    int vtState;                // 0=unknown, 1=VT-capable (fast ~1-2ms), 2=CI-only (slow ~14ms)
 }
 @end
 @implementation VCamGeom
@@ -197,6 +198,9 @@ static BOOL vcam_cpuCopyPixelBuffer(CVPixelBufferRef src, CVPixelBufferRef dst) 
     os_unfair_lock_lock(&_lock);
     g->ready = buf; g->readySrcID = srcID; g->renders++;
     if (usedVT) g->vtOk++; else g->ciFb++;
+    // Classify fast vs slow for the scheduler. Only meaningful when not rotating: rotation
+    // forces every geometry onto CoreImage, which is not a property of the geometry's format.
+    if (rot == 0) g->vtState = usedVT ? 1 : 2;
     g->poolIdx = (idx + 1) % VCAM_GEOM_POOL;   // next render uses a different slot
     os_unfair_lock_unlock(&_lock);
     return YES;
@@ -218,32 +222,38 @@ static BOOL vcam_cpuCopyPixelBuffer(CVPixelBufferRef src, CVPixelBufferRef dst) 
     os_unfair_lock_unlock(&_lock);
     if (live.count == 0) return;
 
-    // Priority order: the most-emitted geometry is the primary feed (preview/video) and is
-    // rendered every pass so it stays at full rate. Secondary geometries (snapshot/analysis
-    // surfaces) are refreshed only while the render budget lasts, started at a rotating cursor
-    // so none starves across passes. This caps per-frame GPU time so the pump keeps up.
-    NSArray<VCamGeom *> *ordered = [live sortedArrayUsingComparator:^NSComparisonResult(VCamGeom *a, VCamGeom *b) {
-        if (a->emits > b->emits) return NSOrderedAscending;   // more emits = higher priority
-        if (a->emits < b->emits) return NSOrderedDescending;
-        return NSOrderedSame;
-    }];
-
-    NSMutableArray<VCamGeom *> *todo = [NSMutableArray arrayWithCapacity:ordered.count];
-    [todo addObject:ordered[0]];                 // primary: always
-    NSUInteger sec = ordered.count - 1;          // number of secondary geometries
-    if (sec > 0) {
-        NSUInteger start = _rrCursor % sec;
-        for (NSUInteger i = 0; i < sec; i++)
-            [todo addObject:ordered[1 + ((start + i) % sec)]];
-        _rrCursor = (start + 1) % sec;           // advance one secondary per pass
+    // Partition by render cost. VT-capable geometries (and not-yet-probed ones) are cheap
+    // (~1-2ms hw scale+convert); CI-only geometries are ~14ms each (a format VT rejects, e.g.
+    // the private pf20/p420 preview surfaces -- or EVERY geometry while rotating). The old
+    // "most-emitted is primary, budget-gate the rest" scheme let a single slow CoreImage
+    // surface eat the whole 22ms budget and starve the fast ones, so a VT-friendly consumer
+    // (the probe, a data output) would miss distinct frames and its content fps collapsed to
+    // ~15 even though its own transfer was cheap. Now: render ALL fast geometries every source
+    // frame unconditionally, then let the slow ones share the leftover budget round-robin.
+    int rotNow = atomic_load_explicit(&_rotation, memory_order_relaxed);
+    NSMutableArray<VCamGeom *> *fast = [NSMutableArray array];
+    NSMutableArray<VCamGeom *> *slow = [NSMutableArray array];
+    for (VCamGeom *g in live) {
+        if (rotNow != 0 || g->vtState == 2) [slow addObject:g];   // CI-only (slow)
+        else                                 [fast addObject:g];   // VT-capable or unprobed
     }
 
-    double budgetEnd = now + kVCamRenderBudgetSec;
     uint64_t renderedThisPass = 0;
-    for (NSUInteger i = 0; i < todo.count; i++) {
-        // Primary (i==0) always renders; stop pulling in secondaries once the budget is spent.
-        if (i > 0 && [self nowSec] >= budgetEnd) break;
-        if ([self renderGeom:todo[i] src:src srcID:srcID]) renderedThisPass++;
+    // 1) Every fast geometry, unconditionally -- they're cheap and must stay at full rate.
+    for (VCamGeom *g in fast)
+        if ([self renderGeom:g src:src srcID:srcID]) renderedThisPass++;
+
+    // 2) Slow geometries under the remaining budget, round-robin. At least one renders per
+    //    pass (so none starves forever); the rest only while the budget lasts.
+    NSUInteger ns = slow.count;
+    if (ns > 0) {
+        double budgetEnd = now + kVCamRenderBudgetSec;
+        NSUInteger start = _rrCursor % ns;
+        for (NSUInteger i = 0; i < ns; i++) {
+            if (i > 0 && [self nowSec] >= budgetEnd) break;   // always do at least slow[start]
+            if ([self renderGeom:slow[(start + i) % ns] src:src srcID:srcID]) renderedThisPass++;
+        }
+        _rrCursor = (start + 1) % ns;   // advance one slow geometry per pass
     }
 
     // Measure concurrency: how many geometries we actually render per source frame.
