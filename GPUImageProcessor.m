@@ -2,9 +2,10 @@
 //
 // The render (~GPU time, several ms) must never block mediaserverd's emit thread or the camera
 // pipeline stutters. So: a background caller (VCamCore's render timer) hands each NEW source frame
-// to -renderSource:, which GPU-renders it into a triple-buffered "ready" slot for every destination
-// geometry the emit path has registered. The emit path calls -copyLatestInto:, which only does a
-// CPU memcpy of the latest ready slot into the camera buffer — microseconds, never blocks.
+// to -renderSource:, which GPU-renders it into a timeline-tagged ready-ring for every destination
+// geometry the emit path has registered. The emit path calls -copyFrameForPlayhead:into:, which
+// only does a CPU memcpy of the ring slot matching its playhead into the camera buffer —
+// microseconds, never blocks.
 //
 // Source is BGRA (mp4 decoder, or NDIShmSource's UYVY->BGRA); destination is the camera buffer
 // (e.g. 420v). CIContext does RGB->YUV + scale; rotation is a free orientation transform.
@@ -17,7 +18,14 @@
 #import <os/lock.h>
 #import <stdatomic.h>
 
-#define VCAM_GEOM_POOL 3
+// Per-geometry ready-ring depth. The render pump writes each new source frame into the next slot
+// (tagged with its timeline time); the emit path selects the slot matching its own playhead. Must
+// span a few source-frame intervals so a frame survives from render until the emit that needs it,
+// but small enough to bound pinned memory inside mediaserverd. 6 frames ~= 200ms at 30fps.
+#define VCAM_READY_RING 6
+// A geometry whose emit path has gone quiet this long has its ring buffers freed to reclaim memory
+// (its counters are kept so the diagnostic report survives). Re-allocated lazily if it returns.
+static const double kVCamGeomIdleFreeSec = 3.0;
 
 // Per-source-frame GPU render budget. The primary (most-emitted) geometry is always rendered;
 // secondary geometries are refreshed only while this budget lasts, rotated for fairness. At
@@ -50,16 +58,22 @@ static BOOL vcam_cpuCopyPixelBuffer(CVPixelBufferRef src, CVPixelBufferRef dst) 
     return ok;
 }
 
-// One destination geometry: a triple-buffer of rendered frames + the latest-ready pointer.
+// One destination geometry: a ring of rendered frames, each tagged with the timeline time of the
+// source frame it holds. The emit path selects by playhead rather than taking "the latest", so a
+// given source frame is presented for its correct span no matter how the render-pump and camera
+// clocks drift -- that is what kills the phase-beat stutter.
 @interface VCamGeom : NSObject {
 @public
     size_t w, h; OSType fmt;
-    CVPixelBufferRef pool[VCAM_GEOM_POOL];
-    int poolIdx;
-    CVPixelBufferRef ready;     // latest fully-rendered (points into pool); not retained here
-    uint64_t readySrcID;
-    double lastSeen;            // uptime of last emit touch (to retire dead geometries)
+    CVPixelBufferRef rbuf[VCAM_READY_RING];   // rendered frames (retained)
+    double   rt[VCAM_READY_RING];             // timeline time (s) of the frame in each slot
+    uint64_t rno[VCAM_READY_RING];            // source frame number in each slot
+    int rhead;                                // next slot to write
+    int rcount;                               // valid slots (<= VCAM_READY_RING)
+    double lastSeen;            // uptime of last emit touch (to free idle rings / retire)
     uint64_t emits;             // how many times the emit path asked for this geometry
+    uint64_t lastEmitNo;        // source frame number the last emit delivered (distinct detector)
+    uint64_t emitDistinct;      // distinct source frames actually delivered (emit-side contentFps)
     uint64_t renders;           // how many times we GPU-rendered it
     uint64_t vtOk;              // renders via the fast VT path
     uint64_t ciFb;              // renders via the slow CoreImage fallback (VT couldn't do it)
@@ -67,7 +81,7 @@ static BOOL vcam_cpuCopyPixelBuffer(CVPixelBufferRef src, CVPixelBufferRef dst) 
 }
 @end
 @implementation VCamGeom
-- (void)dealloc { for (int i = 0; i < VCAM_GEOM_POOL; i++) if (pool[i]) CFRelease(pool[i]); }
+- (void)dealloc { for (int i = 0; i < VCAM_READY_RING; i++) if (rbuf[i]) CFRelease(rbuf[i]); }
 @end
 
 @implementation GPUImageProcessor {
@@ -154,19 +168,19 @@ static BOOL vcam_cpuCopyPixelBuffer(CVPixelBufferRef src, CVPixelBufferRef dst) 
     } @catch (id ex) { NSLog(@"[vcam-msd] render exception: %@", ex); return NO; }
 }
 
-// Render the source frame into one geometry's next pool slot and publish it as that geometry's
-// ready buffer. Returns YES if a frame was rendered. Called only from renderSource: (render queue).
+// Render the source frame into one geometry's next ring slot, tagged with its timeline time, and
+// advance the ring head. Returns YES if a frame was rendered. Called only from renderSource:.
 // Fast path: VTPixelTransferSession (dedicated hw, ~1-2ms) for scale+convert, crop-to-fill. Falls
 // back to the CoreImage path only for rotation, or if VT can't handle a format/transfer.
-- (BOOL)renderGeom:(VCamGeom *)g src:(CVPixelBufferRef)src srcID:(uint64_t)srcID {
+- (BOOL)renderGeom:(VCamGeom *)g src:(CVPixelBufferRef)src srcID:(uint64_t)srcID time:(double)t {
     os_unfair_lock_lock(&_lock);
-    int idx = g->poolIdx;
-    CVPixelBufferRef buf = g->pool[idx];
+    int idx = g->rhead;
+    CVPixelBufferRef buf = g->rbuf[idx];
     if (!buf) {
         NSDictionary *attrs = @{ (NSString *)kCVPixelBufferIOSurfacePropertiesKey : @{} };
         if (CVPixelBufferCreate(kCFAllocatorDefault, g->w, g->h, g->fmt,
                                 (__bridge CFDictionaryRef)attrs, &buf) == kCVReturnSuccess) {
-            g->pool[idx] = buf;
+            g->rbuf[idx] = buf;
         } else buf = NULL;
     }
     size_t w = g->w, h = g->h;
@@ -196,28 +210,37 @@ static BOOL vcam_cpuCopyPixelBuffer(CVPixelBufferRef src, CVPixelBufferRef dst) 
                memory_order_relaxed, memory_order_relaxed)) {}
 
     os_unfair_lock_lock(&_lock);
-    g->ready = buf; g->readySrcID = srcID; g->renders++;
+    g->rt[idx] = t; g->rno[idx] = srcID;        // publish this slot on the timeline
+    g->rhead = (idx + 1) % VCAM_READY_RING;
+    if (g->rcount < VCAM_READY_RING) g->rcount++;
+    g->renders++;
     if (usedVT) g->vtOk++; else g->ciFb++;
     // Classify fast vs slow for the scheduler. Only meaningful when not rotating: rotation
     // forces every geometry onto CoreImage, which is not a property of the geometry's format.
     if (rot == 0) g->vtState = usedVT ? 1 : 2;
-    g->poolIdx = (idx + 1) % VCAM_GEOM_POOL;   // next render uses a different slot
     os_unfair_lock_unlock(&_lock);
     return YES;
 }
 
-- (void)renderSource:(CVPixelBufferRef)src srcID:(uint64_t)srcID {
+- (void)renderSource:(CVPixelBufferRef)src srcID:(uint64_t)srcID time:(double)t {
     if (!src) return;
 
     // Render only geometries emitted-to recently, but KEEP all entries so the diagnostic report
     // survives the camera app being backgrounded (retiring entries erased the report). A
     // backgrounded app stops emitting, so its surfaces age out of this set within 2s and the
-    // app you are actually using gets the GPU.
+    // app you are actually using gets the GPU. Rings idle longer than kVCamGeomIdleFreeSec have
+    // their buffers freed here (counters kept) so dead geometries don't pin memory in mediaserverd.
     double now = [self nowSec];
     os_unfair_lock_lock(&_lock);
     NSMutableArray<VCamGeom *> *live = [NSMutableArray array];
     [_geoms enumerateKeysAndObjectsUsingBlock:^(NSString *k, VCamGeom *g, BOOL *s) {
-        if (now - g->lastSeen <= 2.0) [live addObject:g];
+        double idle = now - g->lastSeen;
+        if (idle <= 2.0) {
+            [live addObject:g];
+        } else if (idle > kVCamGeomIdleFreeSec && g->rcount > 0) {
+            for (int i = 0; i < VCAM_READY_RING; i++) if (g->rbuf[i]) { CFRelease(g->rbuf[i]); g->rbuf[i] = NULL; }
+            g->rhead = 0; g->rcount = 0;
+        }
     }];
     os_unfair_lock_unlock(&_lock);
     if (live.count == 0) return;
@@ -241,7 +264,7 @@ static BOOL vcam_cpuCopyPixelBuffer(CVPixelBufferRef src, CVPixelBufferRef dst) 
     uint64_t renderedThisPass = 0;
     // 1) Every fast geometry, unconditionally -- they're cheap and must stay at full rate.
     for (VCamGeom *g in fast)
-        if ([self renderGeom:g src:src srcID:srcID]) renderedThisPass++;
+        if ([self renderGeom:g src:src srcID:srcID time:t]) renderedThisPass++;
 
     // 2) Slow geometries under the remaining budget, round-robin. At least one renders per
     //    pass (so none starves forever); the rest only while the budget lasts.
@@ -251,7 +274,7 @@ static BOOL vcam_cpuCopyPixelBuffer(CVPixelBufferRef src, CVPixelBufferRef dst) 
         NSUInteger start = _rrCursor % ns;
         for (NSUInteger i = 0; i < ns; i++) {
             if (i > 0 && [self nowSec] >= budgetEnd) break;   // always do at least slow[start]
-            if ([self renderGeom:slow[(start + i) % ns] src:src srcID:srcID]) renderedThisPass++;
+            if ([self renderGeom:slow[(start + i) % ns] src:src srcID:srcID time:t]) renderedThisPass++;
         }
         _rrCursor = (start + 1) % ns;   // advance one slow geometry per pass
     }
@@ -275,7 +298,8 @@ static BOOL vcam_cpuCopyPixelBuffer(CVPixelBufferRef src, CVPixelBufferRef dst) 
     NSMutableString *s = [NSMutableString stringWithFormat:
         @"--- render concurrency (rotation=%d°) ---\nsourceFramesRendered=%llu geomsPerFrame avg=%.2f max=%llu\n"
         @"renderPath totals: VT(fast)=%llu  CoreImage(slow)=%llu\n"
-        @"--- dst geometries seen (vt=fast path, ci=slow CoreImage) ---\n",
+        @"--- dst geometries (delivered(distinct)=distinct src frames the emit actually showed; "
+        @"vt=fast path, ci=slow CoreImage) ---\n",
         atomic_load_explicit(&_rotation, memory_order_relaxed),
         passes, perFrame, atomic_load_explicit(&_maxGeomsPerPass, memory_order_relaxed),
         atomic_load_explicit(&_vtOkTotal, memory_order_relaxed),
@@ -284,8 +308,8 @@ static BOOL vcam_cpuCopyPixelBuffer(CVPixelBufferRef src, CVPixelBufferRef dst) 
     [_geoms enumerateKeysAndObjectsUsingBlock:^(NSString *k, VCamGeom *g, BOOL *stop) {
         char fcc[5] = {0};
         fcc[0]=(g->fmt>>24)&0xff; fcc[1]=(g->fmt>>16)&0xff; fcc[2]=(g->fmt>>8)&0xff; fcc[3]=g->fmt&0xff;
-        [s appendFormat:@"%zux%zu '%s': emits=%llu renders=%llu  vt=%llu ci=%llu\n",
-            g->w, g->h, fcc, g->emits, g->renders, g->vtOk, g->ciFb];
+        [s appendFormat:@"%zux%zu '%s': emits=%llu delivered(distinct)=%llu renders=%llu  vt=%llu ci=%llu\n",
+            g->w, g->h, fcc, g->emits, g->emitDistinct, g->renders, g->vtOk, g->ciFb];
     }];
     os_unfair_lock_unlock(&_lock);
     return s;
@@ -295,7 +319,7 @@ static BOOL vcam_cpuCopyPixelBuffer(CVPixelBufferRef src, CVPixelBufferRef dst) 
 - (uint64_t)ciTotal       { return atomic_load_explicit(&_ciTotal, memory_order_relaxed); }
 - (int)rotationDegrees    { return atomic_load_explicit(&_rotation, memory_order_relaxed); }
 
-- (BOOL)copyLatestInto:(CVPixelBufferRef)dst {
+- (BOOL)copyFrameForPlayhead:(double)playhead into:(CVPixelBufferRef)dst {
     if (!dst) return NO;
     size_t w = CVPixelBufferGetWidth(dst), h = CVPixelBufferGetHeight(dst);
     OSType fmt = CVPixelBufferGetPixelFormatType(dst);
@@ -306,13 +330,33 @@ static BOOL vcam_cpuCopyPixelBuffer(CVPixelBufferRef src, CVPixelBufferRef dst) 
     if (!g) { g = [VCamGeom new]; g->w = w; g->h = h; g->fmt = fmt; _geoms[key] = g; }
     g->lastSeen = [self nowSec];
     g->emits++;
-    CVPixelBufferRef ready = g->ready;
-    if (ready) CFRetain(ready);
+
+    // Select the rendered frame for this emit's playhead. Timeline times increase with render
+    // order, so scanning newest-first, the first slot with rt <= playhead is the right one (the
+    // frame that should be on screen now). playhead < 0 (live/NDI, or not yet anchored) -> newest.
+    // playhead before everything we hold (startup/after an idle-free) -> the oldest we have.
+    CVPixelBufferRef sel = NULL;
+    if (g->rcount > 0) {
+        int newest = (g->rhead - 1 + VCAM_READY_RING) % VCAM_READY_RING;
+        int pick = newest;
+        if (playhead >= 0.0) {
+            int found = -1;
+            for (int i = 0; i < g->rcount; i++) {
+                int idx = (newest - i + VCAM_READY_RING) % VCAM_READY_RING;
+                if (g->rt[idx] <= playhead) { found = idx; break; }
+            }
+            pick = (found >= 0) ? found : (g->rhead - g->rcount + VCAM_READY_RING) % VCAM_READY_RING;
+        }
+        sel = g->rbuf[pick];
+        if (sel) CFRetain(sel);
+        uint64_t pno = g->rno[pick];     // emit-side contentFps: count only when the frame changed
+        if (pno != g->lastEmitNo) { g->emitDistinct++; g->lastEmitNo = pno; }
+    }
     os_unfair_lock_unlock(&_lock);
 
-    if (!ready) return NO;                 // nothing rendered yet -> passthrough
-    BOOL ok = vcam_cpuCopyPixelBuffer(ready, dst);
-    CFRelease(ready);
+    if (!sel) return NO;                    // nothing rendered yet -> passthrough
+    BOOL ok = vcam_cpuCopyPixelBuffer(sel, dst);
+    CFRelease(sel);
     if (ok) atomic_fetch_add_explicit(&_hitCount, 1, memory_order_relaxed);
     return ok;
 }

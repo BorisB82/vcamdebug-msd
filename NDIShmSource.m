@@ -87,6 +87,16 @@
     return (seq & 1ULL) ? 0 : seq;   // odd = write in progress
 }
 
+// Live source: no playhead/timeline. Tag frames with wall-clock uptime for ordering only; the
+// emit path uses the newest rendered frame (see currentPlayhead).
+- (CVPixelBufferRef)copyCurrentFrame:(uint64_t *)outNo time:(double *)outT {
+    if (outNo) *outNo = [self latestFrameID];
+    if (outT)  *outT  = NSProcessInfo.processInfo.systemUptime;
+    return [self latestFrameRetained];
+}
+
+- (double)currentPlayhead { return -1.0; }   // live: no timeline -> newest-frame selection
+
 // Caller holds _lock. 32BGRA pool: the daemon publishes UYVY, we convert UYVY->BGRA here with
 // vImage, and hand BGRA to VideoToolbox — the same hardware transfer path the mp4 source uses
 // (UYVY->420v directly was the software fallback / -12905). This conversion is in mediaserverd,

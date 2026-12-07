@@ -201,6 +201,31 @@ typedef struct {
     return no;
 }
 
+// Timeline-accurate pull: the frame for the current playhead plus its timeline time + number,
+// atomically. The render pump tags each rendered frame with `t` so the emit path can re-select
+// by playhead and dodge the producer/consumer phase-beat.
+- (CVPixelBufferRef)copyCurrentFrame:(uint64_t *)outNo time:(double *)outT {
+    double now = NSProcessInfo.processInfo.systemUptime;
+    os_unfair_lock_lock(&_lock);
+    int idx = [self selectIndexLocked:now];
+    CVPixelBufferRef pb = NULL; uint64_t no = 0; double t = 0.0;
+    if (idx >= 0) { pb = _ring[idx].pb; no = _ring[idx].no; t = _ring[idx].t; if (pb) CFRetain(pb); }
+    os_unfair_lock_unlock(&_lock);
+    if (outNo) *outNo = no;
+    if (outT)  *outT  = t;
+    return pb;
+}
+
+// The playhead on the same monotonic timeline the ring frames are tagged with. Negative until
+// playback has anchored (first selection), so the emit path falls back to the newest frame.
+- (double)currentPlayhead {
+    double now = NSProcessInfo.processInfo.systemUptime;
+    os_unfair_lock_lock(&_lock);
+    double ph = _anchored ? (now - _startUptime) + _startPTS : -1.0;
+    os_unfair_lock_unlock(&_lock);
+    return ph;
+}
+
 // Diagnostics: true decode throughput, ring occupancy, and underrun count. These separate "decoder
 // can't fill the ring" (decodeCount/sec < source fps) from "content not advancing for another reason".
 - (uint64_t)decodeCount   { return atomic_load_explicit(&_decodeCount, memory_order_relaxed); }

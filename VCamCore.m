@@ -147,13 +147,18 @@ static inline BOOL vcam_isLossyDestination(OSType fmt) {
     if (!atomic_load_explicit(&_enabled, memory_order_relaxed)) return;
     id<VCamFrameSource> source = _activeSource;
     if (!source) return;
-    uint64_t srcID = [source latestFrameID];
-    if (srcID == 0 || srcID == _lastRenderedID) return;
-    CVPixelBufferRef src = [source latestFrameRetained];
+    // Pull the current-playhead frame with its timeline time. Only render when the frame number
+    // advanced (we poll at 60Hz but content is ~30fps), so each distinct source frame lands in the
+    // ready-ring exactly once, tagged with its time. The emit path then re-selects by its own
+    // playhead -- the render-pump's polling jitter no longer decides which frame is shown.
+    uint64_t no = 0; double t = 0.0;
+    CVPixelBufferRef src = [source copyCurrentFrame:&no time:&t];
     if (!src) return;
-    [_gpuProcessor renderSource:src srcID:srcID];
+    if (no != 0 && no != _lastRenderedID) {
+        [_gpuProcessor renderSource:src srcID:no time:t];
+        _lastRenderedID = no;
+    }
     CFRelease(src);
-    _lastRenderedID = srcID;
 }
 
 // Reads the configured source path from kVCamConfigPlist ({"source": "/path/to/clip.mp4"}),
@@ -402,10 +407,14 @@ static inline BOOL vcam_isLossyDestination(OSType fmt) {
         return NO;
     }
 
-    // Emit hot path: copy the latest off-thread-rendered frame into the camera buffer. No render
-    // here — the GPU work happens on _renderQueue (renderTick), so this stays a quick memcpy.
+    // Emit hot path: copy the rendered frame for THIS emit's playhead into the camera buffer.
+    // Selecting by playhead here (not "the latest published") is what removes the phase-beat: the
+    // camera's own clock drives selection, so each emit advances exactly one source frame. No
+    // render here — the GPU work happens on _renderQueue (renderTick), so this stays a quick memcpy.
     atomic_fetch_add_explicit(&_hitVTAttempt, 1, memory_order_relaxed);
-    if (![_gpuProcessor copyLatestInto:dstPB]) {  // not rendered yet -> pass real camera through
+    id<VCamFrameSource> src = _activeSource;
+    double playhead = src ? [src currentPlayhead] : -1.0;   // nil -> newest (messaging nil gives 0.0)
+    if (![_gpuProcessor copyFrameForPlayhead:playhead into:dstPB]) {  // not rendered yet -> passthrough
         atomic_fetch_add_explicit(&_hitNoSrc, 1, memory_order_relaxed);
         return NO;
     }
