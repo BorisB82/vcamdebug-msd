@@ -22,6 +22,7 @@
 static NSString *const kVCamDefaultVideo = @"/var/mobile/Media/DCIM/vcam.mp4";
 static NSString *const kVCamConfigPlist  = @"/var/mobile/Media/DCIM/vcam_msd.plist";
 static NSString *const kVCamStatsFile    = @"/var/mobile/Media/DCIM/vcam_msd_stats.txt";
+static NSString *const kVCamLogFile      = @"/var/mobile/Media/DCIM/vcam_msd_log.txt";  // rolling 1s time-series
 
 // Darwin notification names. Payload-less: post from any process (control app, CC toggle,
 // Activator, or `notifyutil -p <name>`) to drive the mediaserverd-side gate. The source path
@@ -84,6 +85,7 @@ static inline BOOL vcam_isLossyDestination(OSType fmt) {
     uint64_t _lastUnderrunSnap;    // for ring-underrun rate
 
     dispatch_source_t _statsTimer;
+    NSMutableArray<NSString *> *_logLines;   // rolling 1s time-series written to kVCamLogFile
 
     // Off-emit-thread GPU render pump: pulls new source frames and renders them so the emit
     // path only has to copy. Keeps the ~GPU-time render off mediaserverd's emit thread.
@@ -113,10 +115,12 @@ static inline BOOL vcam_isLossyDestination(OSType fmt) {
 
         [self registerControlNotifications];
 
+        _logLines = [NSMutableArray array];
         dispatch_queue_t q = dispatch_queue_create("com.vcamplus.msd.stats", DISPATCH_QUEUE_SERIAL);
         _statsTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
-        dispatch_source_set_timer(_statsTimer, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC),
-                                  5 * NSEC_PER_SEC, 100 * NSEC_PER_MSEC);
+        // 1 Hz so the rolling log has fine enough granularity to see the content-fps oscillation.
+        dispatch_source_set_timer(_statsTimer, dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC),
+                                  1 * NSEC_PER_SEC, 100 * NSEC_PER_MSEC);
         __weak typeof(self) weakSelf = self;
         dispatch_source_set_event_handler(_statsTimer, ^{
             @autoreleasepool { [weakSelf dumpStats]; }
@@ -332,6 +336,22 @@ static inline BOOL vcam_isLossyDestination(OSType fmt) {
     [s appendString:[_gpuProcessor geometryReport]];
     [s appendString:[[VCamRecorder shared] statusReport]];
     [s writeToFile:kVCamStatsFile atomically:YES encoding:NSUTF8StringEncoding error:nil];
+
+    // Rolling 1s time-series: one compact line per tick so the oscillation is visible as a log
+    // (not a point-in-time snapshot). decodeFps vs contentFps localizes decode- vs render-bound.
+    if (atomic_load(&_enabled)) {
+        NSString *line = [NSString stringWithFormat:
+            @"%@  %@ %ux%u '%s'  decodeFps=%.1f contentFps=%.1f renderFps=%.1f emitFps=%.1f  ring=%d ur/s=%.1f rndUs=%.0f",
+            [NSDateFormatter localizedStringFromDate:NSDate.date dateStyle:NSDateFormatterNoStyle
+                                           timeStyle:NSDateFormatterMediumStyle],
+            _ndiMode ? @"ndi" : @"file", w, h, fcc,
+            decodeFps, srcFps, renderFps, emitFps, ringFill, underrunPerSec, rebuildMeanUs];
+        [_logLines addObject:line];
+        if (_logLines.count > 3000) [_logLines removeObjectsInRange:NSMakeRange(0, _logLines.count - 3000)];
+        NSString *blob = [@"=== vcam-msd rolling log (1 line/sec; decodeFps=into ring, contentFps=distinct selected) ===\n"
+                          stringByAppendingString:[_logLines componentsJoinedByString:@"\n"]];
+        [blob writeToFile:kVCamLogFile atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    }
 }
 
 // Hot path: a single relaxed atomic load, no stat/syscall. State is driven entirely by the
