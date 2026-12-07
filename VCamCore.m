@@ -32,6 +32,11 @@ static NSString *const kVCamNoteDisable = @"com.vcamplus.msd.disable";
 static NSString *const kVCamNoteToggle  = @"com.vcamplus.msd.toggle";
 static NSString *const kVCamNoteReload  = @"com.vcamplus.msd.reload";
 
+// How far ahead of the playhead the render pump renders (~1.5 frames at 30fps). Big enough to
+// cover camera-emit jitter so the needed frame is always pre-rendered; small enough to stay well
+// inside the decoder's ~120ms lead. Adds readiness, not display latency (emit selects by playhead).
+static const double kVCamRenderLeadSec = 0.05;
+
 static inline BOOL vcam_isLossyDestination(OSType fmt) {
     switch (fmt) {
         case 0x2D387630:
@@ -147,12 +152,14 @@ static inline BOOL vcam_isLossyDestination(OSType fmt) {
     if (!atomic_load_explicit(&_enabled, memory_order_relaxed)) return;
     id<VCamFrameSource> source = _activeSource;
     if (!source) return;
-    // Pull the current-playhead frame with its timeline time. Only render when the frame number
-    // advanced (we poll at 60Hz but content is ~30fps), so each distinct source frame lands in the
-    // ready-ring exactly once, tagged with its time. The emit path then re-selects by its own
-    // playhead -- the render-pump's polling jitter no longer decides which frame is shown.
+    // Pull the frame a little AHEAD of the playhead, with its timeline time. Rendering ahead keeps
+    // the ready-ring populated past the playhead so the exact frame each camera emit asks for is
+    // already there -- an early (jittered) emit no longer has to repeat the previous frame. Only
+    // render when the frame number advanced (we poll at 60Hz but content is ~30fps), so each
+    // distinct source frame lands in the ready-ring once; the emit path re-selects by its own
+    // playhead, so the lead adds readiness, not latency.
     uint64_t no = 0; double t = 0.0;
-    CVPixelBufferRef src = [source copyCurrentFrame:&no time:&t];
+    CVPixelBufferRef src = [source copyFrameAhead:kVCamRenderLeadSec no:&no time:&t];
     if (!src) return;
     if (no != 0 && no != _lastRenderedID) {
         [_gpuProcessor renderSource:src srcID:no time:t];

@@ -201,13 +201,37 @@ typedef struct {
     return no;
 }
 
-// Timeline-accurate pull: the frame for the current playhead plus its timeline time + number,
-// atomically. The render pump tags each rendered frame with `t` so the emit path can re-select
-// by playhead and dodge the producer/consumer phase-beat.
-- (CVPixelBufferRef)copyCurrentFrame:(uint64_t *)outNo time:(double *)outT {
+// Caller holds _lock. Pure selection for an absolute target time: the latest frame with t <=
+// playhead, clamped to the newest decoded frame. Unlike selectIndexLocked it neither anchors nor
+// resyncs -- used to look a little ahead of the real playhead without disturbing the anchor.
+- (int)indexForPlayheadLocked:(double)playhead {
+    if (_count == 0) return -1;
+    int tail = (_head - _count + VP_RING) % VP_RING;
+    int newest = (_head - 1 + VP_RING) % VP_RING;
+    if (playhead >= _ring[newest].t) return newest;   // target beyond what's decoded -> newest
+    int best = tail;
+    for (int i = 0; i < _count; i++) {
+        int idx = (tail + i) % VP_RING;
+        if (_ring[idx].t <= playhead) best = idx; else break;
+    }
+    return best;
+}
+
+// Timeline-accurate pull for the render pump: the frame for (playhead + lead), plus its timeline
+// time + number, atomically. Rendering a little AHEAD of the real playhead means the frame each
+// camera emit will ask for is already in the downstream ready-ring before the emit arrives -- so
+// an early (jittered) emit no longer has to repeat the previous frame. `lead` adds no display
+// latency: the emit still selects by its own playhead, this only changes readiness. lead<=0 gives
+// exactly the current-playhead frame.
+- (CVPixelBufferRef)copyFrameAhead:(double)lead no:(uint64_t *)outNo time:(double *)outT {
     double now = NSProcessInfo.processInfo.systemUptime;
     os_unfair_lock_lock(&_lock);
-    int idx = [self selectIndexLocked:now];
+    int idx = [self selectIndexLocked:now];              // anchors + resyncs on the true playhead
+    if (idx >= 0 && lead > 0.0) {
+        double target = (now - _startUptime) + _startPTS + lead;
+        int ahead = [self indexForPlayheadLocked:target];
+        if (ahead >= 0) idx = ahead;
+    }
     CVPixelBufferRef pb = NULL; uint64_t no = 0; double t = 0.0;
     if (idx >= 0) { pb = _ring[idx].pb; no = _ring[idx].no; t = _ring[idx].t; if (pb) CFRetain(pb); }
     os_unfair_lock_unlock(&_lock);

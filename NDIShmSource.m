@@ -87,9 +87,10 @@
     return (seq & 1ULL) ? 0 : seq;   // odd = write in progress
 }
 
-// Live source: no playhead/timeline. Tag frames with wall-clock uptime for ordering only; the
-// emit path uses the newest rendered frame (see currentPlayhead).
-- (CVPixelBufferRef)copyCurrentFrame:(uint64_t *)outNo time:(double *)outT {
+// Live source: no playhead/timeline, so `lead` is meaningless -- always the latest frame. Tag with
+// wall-clock uptime for ordering only; the emit path uses the newest rendered frame (currentPlayhead<0).
+- (CVPixelBufferRef)copyFrameAhead:(double)lead no:(uint64_t *)outNo time:(double *)outT {
+    (void)lead;
     if (outNo) *outNo = [self latestFrameID];
     if (outT)  *outT  = NSProcessInfo.processInfo.systemUptime;
     return [self latestFrameRetained];

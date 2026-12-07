@@ -13,10 +13,11 @@ NS_ASSUME_NONNULL_BEGIN
 - (nullable CVPixelBufferRef)latestFrameRetained CF_RETURNS_RETAINED;
 - (uint64_t)latestFrameID;   // 0 means "no frame available"
 
-// Timeline-accurate pull for the render pump: the frame for the current playhead, plus its
-// monotonic timeline time (seconds) and frame number, in one locked read. Lets the emit path
-// re-select the right frame by time instead of grabbing "whatever was published last".
-- (nullable CVPixelBufferRef)copyCurrentFrame:(uint64_t *)outNo time:(double *)outT CF_RETURNS_RETAINED;
+// Timeline-accurate pull for the render pump: the frame for (current playhead + lead), plus its
+// monotonic timeline time (seconds) and frame number, in one locked read. The render pump renders
+// slightly ahead so the frame each emit needs is ready before it asks; the emit path still selects
+// by its own playhead. lead<=0 gives the current-playhead frame. (Live sources ignore lead.)
+- (nullable CVPixelBufferRef)copyFrameAhead:(double)lead no:(uint64_t *)outNo time:(double *)outT CF_RETURNS_RETAINED;
 
 // The current playback playhead on the same timeline (seconds), or a negative value if the
 // source has no playhead (e.g. live NDI) -> the emit path then uses the newest rendered frame.
