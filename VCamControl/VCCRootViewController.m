@@ -1,6 +1,7 @@
 #import "VCCRootViewController.h"
 #import "VCCAppDelegate.h"
 #import "VCCRec.h"
+#import "VCCLogViewController.h"
 #import <notify.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <PhotosUI/PhotosUI.h>
@@ -43,9 +44,13 @@ static NSString *const kNDIStatsFile = @"/var/mobile/Media/DCIM/vcam_ndi_stats.t
     self.title = @"VCam Control";
     self.view.backgroundColor = UIColor.systemBackgroundColor;
 
-    self.navigationItem.rightBarButtonItem =
+    UIBarButtonItem *refreshBtn =
         [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh
                                                       target:self action:@selector(refresh)];
+    UIBarButtonItem *logsBtn =
+        [[UIBarButtonItem alloc] initWithTitle:@"Logs" style:UIBarButtonItemStylePlain
+                                        target:self action:@selector(openLogs)];
+    self.navigationItem.rightBarButtonItems = @[refreshBtn, logsBtn];
     self.navigationItem.leftBarButtonItem =
         [[UIBarButtonItem alloc] initWithTitle:@"Rotate 0°" style:UIBarButtonItemStylePlain
                                         target:self action:@selector(tapRotate)];
@@ -65,6 +70,10 @@ static NSString *const kNDIStatsFile = @"/var/mobile/Media/DCIM/vcam_ndi_stats.t
 - (void)dealloc { [NSNotificationCenter.defaultCenter removeObserver:self]; }
 
 - (void)recStateChanged { [self updateRecordButton]; [self refreshStatusSoon]; }
+
+- (void)openLogs {
+    [self.navigationController pushViewController:[VCCLogViewController new] animated:YES];
+}
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];

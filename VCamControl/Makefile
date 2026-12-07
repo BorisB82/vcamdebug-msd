@@ -6,7 +6,7 @@ include $(THEOS)/makefiles/common.mk
 
 APPLICATION_NAME = VCamControl
 
-VCamControl_FILES        = main.m VCCAppDelegate.m VCCRootViewController.m
+VCamControl_FILES        = main.m VCCAppDelegate.m VCCRootViewController.m VCCLogViewController.m
 VCamControl_FRAMEWORKS   = UIKit Foundation UniformTypeIdentifiers PhotosUI Photos AVFoundation UserNotifications
 VCamControl_CFLAGS       = -fobjc-arc -Wno-deprecated-declarations
 VCamControl_CODESIGN_FLAGS = -Sentitlements.plist
