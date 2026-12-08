@@ -25,6 +25,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (uint64_t)decodeCount;    // frames decoded + pushed since start (true decode throughput)
 - (uint64_t)underrunCount;  // times the playhead outran the newest decoded frame
 - (int)ringFill;            // frames currently buffered (0..ring size)
+- (uint64_t)seamCount;      // loop seams crossed (EOF -> next loop); instant-swap when primed
 
 @end
 

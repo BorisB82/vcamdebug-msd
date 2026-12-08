@@ -48,9 +48,12 @@ typedef struct {
     BOOL _running;
     AVAssetReader *_reader;
     AVAssetReaderTrackOutput *_output;
+    AVAssetReader *_nextReader;       // next loop's reader, pre-started so the EOF swap is instant
+    AVAssetReaderTrackOutput *_nextOutput;
     AVURLAsset *_asset;              // cached + reused across loops (no re-parse per loop)
     AVAssetTrack *_track;
     double _frameInterval;           // 1/source-fps; used only to bridge the loop seam
+    _Atomic uint64_t _seamCount;      // loop seams crossed (diagnostic)
 
     // Decode-thread timeline state.
     double _loopBase;                // timeline offset for the current loop
@@ -91,6 +94,8 @@ typedef struct {
     }
     [_reader cancelReading];
     _reader = nil; _output = nil;
+    [_nextReader cancelReading];
+    _nextReader = nil; _nextOutput = nil;
     _asset = nil; _track = nil;      // reload on next start (handles same-path replacement)
     _clipFirstPTS = kCMTimeInvalid;
     _loopBase = 0; _lastTimelinePTS = 0;
@@ -113,9 +118,10 @@ typedef struct {
     if (wasRunning) [self start];
 }
 
-- (BOOL)openReader {
-    // Parse the container once; reuse the asset + track. An AVAssetReader is one-shot, so each loop
-    // needs a fresh reader, but only rebuilding the reader (not the asset) keeps the loop cheap.
+// Build a fresh reader+output for the (cached) asset, already startReading from frame 0. An
+// AVAssetReader is one-shot, so each loop needs a new one, but reusing the parsed asset + track
+// keeps it cheap. Does NOT touch the timeline/clip origin -- the caller decides how to splice.
+- (BOOL)buildReader:(AVAssetReader **)outReader output:(AVAssetReaderTrackOutput **)outOutput {
     if (!_asset) {
         _asset = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:_path]
                                      options:@{AVURLAssetPreferPreciseDurationAndTimingKey: @NO}];
@@ -127,22 +133,42 @@ typedef struct {
     }
 
     NSError *err = nil;
-    _reader = [[AVAssetReader alloc] initWithAsset:_asset error:&err];
-    if (!_reader || err) { NSLog(@"[vcam-msd] AVAssetReader create failed: %@", err); return NO; }
+    AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:_asset error:&err];
+    if (!reader || err) { NSLog(@"[vcam-msd] AVAssetReader create failed: %@", err); return NO; }
     NSDictionary *settings = @{
         (NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange),
         (NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
     };
-    _output = [[AVAssetReaderTrackOutput alloc] initWithTrack:_track outputSettings:settings];
-    _output.alwaysCopiesSampleData = NO;
-    if (![_reader canAddOutput:_output]) return NO;
-    [_reader addOutput:_output];
-    if (![_reader startReading]) {
-        NSLog(@"[vcam-msd] AVAssetReader startReading failed: %@", _reader.error);
+    AVAssetReaderTrackOutput *output = [[AVAssetReaderTrackOutput alloc] initWithTrack:_track outputSettings:settings];
+    output.alwaysCopiesSampleData = NO;
+    if (![reader canAddOutput:output]) return NO;
+    [reader addOutput:output];
+    if (![reader startReading]) {
+        NSLog(@"[vcam-msd] AVAssetReader startReading failed: %@", reader.error);
         return NO;
     }
+    *outReader = reader; *outOutput = output;
+    return YES;
+}
+
+// Cold open of the active reader; its first sample (re)defines the clip origin for the timeline.
+- (BOOL)openReader {
+    AVAssetReader *r = nil; AVAssetReaderTrackOutput *o = nil;
+    if (![self buildReader:&r output:&o]) return NO;
+    _reader = r; _output = o;
     _clipFirstPTS = kCMTimeInvalid;   // first frame of this reader session defines the clip origin
     return YES;
+}
+
+// Pre-build the next loop's reader so the EOF swap is instant. startReading begins decoding frame 0
+// immediately, so by the time the current loop ends its first sample is already available -- that
+// removes the ~100-400ms teardown+startReading stall that used to drain the decode-ahead lead at
+// the seam and show up as a burst of repeated frames downstream. Cheap to leave primed: AVFoundation
+// only reads a small bounded lead into the output, then idles until we drain it.
+- (void)primeNextReader {
+    if (_nextReader) return;
+    AVAssetReader *r = nil; AVAssetReaderTrackOutput *o = nil;
+    if ([self buildReader:&r output:&o]) { _nextReader = r; _nextOutput = o; }
 }
 
 // Append a decoded frame (retained) to the ring, releasing whatever old frame it overwrites.
@@ -254,6 +280,7 @@ typedef struct {
 // can't fill the ring" (decodeCount/sec < source fps) from "content not advancing for another reason".
 - (uint64_t)decodeCount   { return atomic_load_explicit(&_decodeCount, memory_order_relaxed); }
 - (uint64_t)underrunCount { return atomic_load_explicit(&_underrunCount, memory_order_relaxed); }
+- (uint64_t)seamCount     { return atomic_load_explicit(&_seamCount, memory_order_relaxed); }
 - (int)ringFill { os_unfair_lock_lock(&_lock); int c = _count; os_unfair_lock_unlock(&_lock); return c; }
 
 // Read the shared anchor (set by the consumer on first use). Returns NO until playback has started.
@@ -276,6 +303,7 @@ typedef struct {
                 _reader = nil; _output = nil;
                 if (![self openReader]) { [NSThread sleepForTimeInterval:0.5]; continue; }
             }
+            [self primeNextReader];   // keep the following loop's reader ready before this one ends
 
             // Don't race through the file before playback has anchored: once the ring is full,
             // wait for the consumer to start (which sets the anchor) so we decode in step with it.
@@ -289,7 +317,14 @@ typedef struct {
             if (!sb) {                                   // EOF: continue the timeline into next loop
                 _loopBase = _lastTimelinePTS + _frameInterval;
                 [_reader cancelReading]; _reader = nil; _output = nil;
-                continue;                                // openReader (reused asset) resumes decode
+                atomic_fetch_add_explicit(&_seamCount, 1, memory_order_relaxed);
+                if (_nextReader) {                       // instant swap -> no decode stall at the seam
+                    _reader = _nextReader; _output = _nextOutput;
+                    _nextReader = nil; _nextOutput = nil;
+                    _clipFirstPTS = kCMTimeInvalid;      // its first sample re-defines the clip origin
+                    [self primeNextReader];              // prepare the loop after this one
+                }
+                continue;                                // no primed reader -> top of loop cold-opens
             }
 
             CMTime pts = CMSampleBufferGetPresentationTimeStamp(sb);

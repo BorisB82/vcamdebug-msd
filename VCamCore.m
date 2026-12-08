@@ -269,6 +269,7 @@ static inline BOOL vcam_isLossyDestination(OSType fmt) {
     LocalVideoPlayer *lp = _ndiMode ? nil : _videoPlayer;   // file mode: decode-ring diagnostics
     uint64_t decNow = lp ? [lp decodeCount] : 0;
     uint64_t urNow  = lp ? [lp underrunCount] : 0;
+    uint64_t seamNow = lp ? [lp seamCount] : 0;
     int ringFill = lp ? [lp ringFill] : 0;
     uint64_t ciNow = [_gpuProcessor ciTotal];
     int rotDeg = [_gpuProcessor rotationDegrees];
@@ -357,11 +358,11 @@ static inline BOOL vcam_isLossyDestination(OSType fmt) {
     // (not a point-in-time snapshot). decodeFps vs contentFps localizes decode- vs render-bound.
     if (atomic_load(&_enabled)) {
         NSString *line = [NSString stringWithFormat:
-            @"%@  %@ %ux%u '%s'  decodeFps=%.1f contentFps=%.1f renderFps=%.1f emitFps=%.1f  ring=%d ur/s=%.1f rndUs=%.0f  rot=%d° ciFps=%.0f",
+            @"%@  %@ %ux%u '%s'  decodeFps=%.1f contentFps=%.1f renderFps=%.1f emitFps=%.1f  ring=%d ur/s=%.1f seams=%llu rndUs=%.0f  rot=%d° ciFps=%.0f",
             [NSDateFormatter localizedStringFromDate:NSDate.date dateStyle:NSDateFormatterNoStyle
                                            timeStyle:NSDateFormatterMediumStyle],
             _ndiMode ? @"ndi" : @"file", w, h, fcc,
-            decodeFps, srcFps, renderFps, emitFps, ringFill, underrunPerSec, rebuildMeanUs, rotDeg, ciFps];
+            decodeFps, srcFps, renderFps, emitFps, ringFill, underrunPerSec, seamNow, rebuildMeanUs, rotDeg, ciFps];
         [_logLines addObject:line];
         if (_logLines.count > 3000) [_logLines removeObjectsInRange:NSMakeRange(0, _logLines.count - 3000)];
         NSString *blob = [@"=== vcam-msd rolling log (1 line/sec; decodeFps=into ring, contentFps=distinct selected) ===\n"
