@@ -50,6 +50,9 @@ typedef struct {
     AVAssetReaderTrackOutput *_output;
     AVAssetReader *_nextReader;       // next loop's reader, pre-started so the EOF swap is instant
     AVAssetReaderTrackOutput *_nextOutput;
+    dispatch_queue_t _primeQueue;     // builds the next reader OFF the decode thread
+    os_unfair_lock _readerLock;       // guards _nextReader/_nextOutput/_priming
+    BOOL _priming;                    // a background build is in flight
     AVURLAsset *_asset;              // cached + reused across loops (no re-parse per loop)
     AVAssetTrack *_track;
     double _frameInterval;           // 1/source-fps; used only to bridge the loop seam
@@ -70,7 +73,9 @@ typedef struct {
     if ((self = [super init])) {
         _path = [path copy];
         _queue = dispatch_queue_create("com.vcamplus.msd.decoder", DISPATCH_QUEUE_SERIAL);
+        _primeQueue = dispatch_queue_create("com.vcamplus.msd.prime", DISPATCH_QUEUE_SERIAL);
         _lock = OS_UNFAIR_LOCK_INIT;
+        _readerLock = OS_UNFAIR_LOCK_INIT;
         _frameInterval = kFrameInterval;
         _clipFirstPTS = kCMTimeInvalid;
     }
@@ -94,8 +99,11 @@ typedef struct {
     }
     [_reader cancelReading];
     _reader = nil; _output = nil;
+    dispatch_sync(_primeQueue, ^{});   // let any in-flight background build finish touching _asset
+    os_unfair_lock_lock(&_readerLock);
     [_nextReader cancelReading];
-    _nextReader = nil; _nextOutput = nil;
+    _nextReader = nil; _nextOutput = nil; _priming = NO;
+    os_unfair_lock_unlock(&_readerLock);
     _asset = nil; _track = nil;      // reload on next start (handles same-path replacement)
     _clipFirstPTS = kCMTimeInvalid;
     _loopBase = 0; _lastTimelinePTS = 0;
@@ -160,15 +168,31 @@ typedef struct {
     return YES;
 }
 
-// Pre-build the next loop's reader so the EOF swap is instant. startReading begins decoding frame 0
-// immediately, so by the time the current loop ends its first sample is already available -- that
-// removes the ~100-400ms teardown+startReading stall that used to drain the decode-ahead lead at
-// the seam and show up as a burst of repeated frames downstream. Cheap to leave primed: AVFoundation
-// only reads a small bounded lead into the output, then idles until we drain it.
+// Pre-build the next loop's reader on a BACKGROUND queue so the EOF swap is instant AND nothing
+// blocks the decode thread. The expensive part -- alloc + startReading + the decoder warming its
+// internal output queue -- is what used to stall the decode thread (whether at reopen-after-EOF or
+// at prime-after-swap); either way the ring (~0.5s) and lead (0.12s) are smaller than that
+// ~0.1-0.4s build, so the playhead caught the newest frame and the render pump repeated it for a
+// burst. Building off-thread, well before the seam, removes that entirely: by EOF the reader is
+// alloc'd, started, and its first sample already decoded, so swap + first copyNextSampleBuffer are
+// both instant and the decode thread never pauses producing frames.
 - (void)primeNextReader {
-    if (_nextReader) return;
-    AVAssetReader *r = nil; AVAssetReaderTrackOutput *o = nil;
-    if ([self buildReader:&r output:&o]) { _nextReader = r; _nextOutput = o; }
+    os_unfair_lock_lock(&_readerLock);
+    BOOL skip = (_nextReader != nil) || _priming;
+    if (!skip) _priming = YES;
+    os_unfair_lock_unlock(&_readerLock);
+    if (skip) return;
+
+    dispatch_async(_primeQueue, ^{
+        BOOL running; @synchronized(self) { running = self->_running; }
+        AVAssetReader *r = nil; AVAssetReaderTrackOutput *o = nil;
+        BOOL ok = running ? [self buildReader:&r output:&o] : NO;
+        os_unfair_lock_lock(&self->_readerLock);
+        if (ok && self->_running) { self->_nextReader = r; self->_nextOutput = o; }
+        else if (r) { [r cancelReading]; }     // stopped mid-build -> discard
+        self->_priming = NO;
+        os_unfair_lock_unlock(&self->_readerLock);
+    });
 }
 
 // Append a decoded frame (retained) to the ring, releasing whatever old frame it overwrites.
@@ -318,12 +342,15 @@ typedef struct {
                 _loopBase = _lastTimelinePTS + _frameInterval;
                 [_reader cancelReading]; _reader = nil; _output = nil;
                 atomic_fetch_add_explicit(&_seamCount, 1, memory_order_relaxed);
-                if (_nextReader) {                       // instant swap -> no decode stall at the seam
-                    _reader = _nextReader; _output = _nextOutput;
-                    _nextReader = nil; _nextOutput = nil;
+                os_unfair_lock_lock(&_readerLock);
+                AVAssetReader *nr = _nextReader; AVAssetReaderTrackOutput *nout = _nextOutput;
+                _nextReader = nil; _nextOutput = nil;
+                os_unfair_lock_unlock(&_readerLock);
+                if (nr) {                                // instant swap -> no decode stall at the seam
+                    _reader = nr; _output = nout;
                     _clipFirstPTS = kCMTimeInvalid;      // its first sample re-defines the clip origin
-                    [self primeNextReader];              // prepare the loop after this one
                 }
+                [self primeNextReader];                  // (async) prepare the loop after this one
                 continue;                                // no primed reader -> top of loop cold-opens
             }
 

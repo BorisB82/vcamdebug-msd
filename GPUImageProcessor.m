@@ -97,6 +97,7 @@ static BOOL vcam_cpuCopyPixelBuffer(CVPixelBufferRef src, CVPixelBufferRef dst) 
     _Atomic uint64_t _vtOkTotal, _ciTotal;   // fast-path vs CoreImage-fallback render totals
     _Atomic uint64_t _renderCount, _renderTotalNs, _renderMaxNs, _hitCount, _failCount;
     _Atomic uint64_t _renderPasses;     // source frames that rendered >=1 geometry
+    _Atomic uint64_t _emitDistinctTotal; // distinct src frames actually delivered (all geometries)
     _Atomic uint64_t _maxGeomsPerPass;  // peak geometries rendered in one source frame
     NSUInteger _rrCursor;               // round-robin cursor over secondary geometries
 }
@@ -317,6 +318,7 @@ static BOOL vcam_cpuCopyPixelBuffer(CVPixelBufferRef src, CVPixelBufferRef dst) 
 
 - (uint64_t)vtOkTotal     { return atomic_load_explicit(&_vtOkTotal, memory_order_relaxed); }
 - (uint64_t)ciTotal       { return atomic_load_explicit(&_ciTotal, memory_order_relaxed); }
+- (uint64_t)emitDistinctTotal { return atomic_load_explicit(&_emitDistinctTotal, memory_order_relaxed); }
 - (int)rotationDegrees    { return atomic_load_explicit(&_rotation, memory_order_relaxed); }
 
 - (BOOL)copyFrameForPlayhead:(double)playhead into:(CVPixelBufferRef)dst {
@@ -350,7 +352,10 @@ static BOOL vcam_cpuCopyPixelBuffer(CVPixelBufferRef src, CVPixelBufferRef dst) 
         sel = g->rbuf[pick];
         if (sel) CFRetain(sel);
         uint64_t pno = g->rno[pick];     // emit-side contentFps: count only when the frame changed
-        if (pno != g->lastEmitNo) { g->emitDistinct++; g->lastEmitNo = pno; }
+        if (pno != g->lastEmitNo) {
+            g->emitDistinct++; g->lastEmitNo = pno;
+            atomic_fetch_add_explicit(&_emitDistinctTotal, 1, memory_order_relaxed);
+        }
     }
     os_unfair_lock_unlock(&_lock);
 
