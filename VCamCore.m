@@ -91,6 +91,7 @@ static inline BOOL vcam_isLossyDestination(OSType fmt) {
     uint64_t _lastCiSnap;          // for the CoreImage-fallback render rate
     uint64_t _lastEmitDistSnap;    // for the emit-side distinct-delivery rate
     uint64_t _lastSrcContentSnap;  // for the source content-change rate
+    uint64_t _lastCensusSeq;       // last loop-census seq emitted to the rolling log
 
     dispatch_source_t _statsTimer;
     NSMutableArray<NSString *> *_logLines;   // rolling 1s time-series written to kVCamLogFile
@@ -371,6 +372,24 @@ static inline BOOL vcam_isLossyDestination(OSType fmt) {
             _ndiMode ? @"ndi" : @"file", w, h, fcc,
             decodeFps, srcContentFps, srcFps, emitDistFps, renderFps, emitFps, ringFill, underrunPerSec, seamNow, rebuildMeanUs, rotDeg, ciFps];
         [_logLines addObject:line];
+
+        // Once per completed loop, emit the clip content census: how many of the clip's own frames
+        // carry new content vs repeat pixels, and where the longest/tail static run sits. This is
+        // the clip-vs-pipeline verdict in one line -- dupes the number-based counters can't see.
+        if (lp) {
+            VCamLoopCensus c = [lp lastLoopCensus];
+            if (c.seq && c.seq != _lastCensusSeq) {
+                _lastCensusSeq = c.seq;
+                uint32_t dupes = (c.frames > c.distinct) ? (c.frames - c.distinct) : 0;
+                double pct = c.frames ? (100.0 * c.distinct / c.frames) : 0.0;
+                [_logLines addObject:[NSString stringWithFormat:
+                    @"    CLIP loop#%llu  %u frames / %u distinct (%.0f%% unique, %u dupes)  dur=%.2fs  "
+                    @"tailStatic=%.2fs  longestStatic=%.2fs @ clip[%.2f..%.2f]s",
+                    c.seq, c.frames, c.distinct, pct, dupes, c.durSec,
+                    c.tailRunSec, c.maxRunSec, c.maxRunStartSec, c.maxRunEndSec]];
+            }
+        }
+
         if (_logLines.count > 3000) [_logLines removeObjectsInRange:NSMakeRange(0, _logLines.count - 3000)];
         NSString *blob = [@"=== vcam-msd rolling log (1 line/sec; decodeFps=into ring, contentFps=distinct selected) ===\n"
                           stringByAppendingString:[_logLines componentsJoinedByString:@"\n"]];

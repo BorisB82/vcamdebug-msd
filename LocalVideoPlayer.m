@@ -32,6 +32,34 @@ typedef struct {
     uint64_t no;          // monotonic frame number (used as the downstream cache id)
 } VPFrame;
 
+// Cheap sparse FNV-1a content fingerprint of a decoded frame (luma plane), used only to census how
+// many decoded frames actually CHANGE content vs repeat identical pixels. ~1024 sampled bytes, a
+// few microseconds; runs on the decode thread, which leads the playhead so the cost is hidden.
+static uint64_t vp_cheapFrameHash(CVPixelBufferRef pb) {
+    if (CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) return 0;
+    uint64_t h = 1469598103934665603ULL;   // FNV-1a offset basis
+    const uint8_t *base; size_t rowBytes, rows;
+    if (CVPixelBufferIsPlanar(pb)) {
+        base = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+        rowBytes = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+        rows = CVPixelBufferGetHeightOfPlane(pb, 0);
+    } else {
+        base = CVPixelBufferGetBaseAddress(pb);
+        rowBytes = CVPixelBufferGetBytesPerRow(pb);
+        rows = CVPixelBufferGetHeight(pb);
+    }
+    if (base && rowBytes && rows) {
+        size_t rowStep = rows > 64 ? rows / 64 : 1;
+        size_t colStep = rowBytes > 16 ? rowBytes / 16 : 1;
+        for (size_t y = 0; y < rows; y += rowStep) {
+            const uint8_t *row = base + y * rowBytes;
+            for (size_t x = 0; x < rowBytes; x += colStep) { h ^= row[x]; h *= 1099511628211ULL; }
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+    return h;
+}
+
 @implementation LocalVideoPlayer {
     NSString *_path;
     dispatch_queue_t _queue;
@@ -63,6 +91,17 @@ typedef struct {
     CMTime _clipFirstPTS;            // first sample PTS of the current reader session
     double _lastTimelinePTS;         // most recent frame's timeline time
 
+    // Per-loop content census (decode thread accumulates; snapshot published at each seam).
+    uint64_t _lastDecHash;           // content hash of the previous decoded frame
+    uint32_t _loopFrames;            // frames decoded in the current loop
+    uint32_t _loopDistinct;          // distinct-content frames in the current loop
+    double _loopFirstClipSec;        // clip-relative time of this loop's first frame
+    double _loopLastClipSec;         // clip-relative time of the most recent frame
+    double _runStartClipSec;         // clip-relative start of the current identical-content run
+    double _loopMaxRunSec, _loopMaxRunStartSec, _loopMaxRunEndSec;  // longest static run this loop
+    os_unfair_lock _censusLock;      // guards the published snapshot below
+    VCamLoopCensus _census;          // last completed loop (read by VCamCore for the rolling log)
+
     // Playback anchor (shared): playhead = (now - _startUptime) + _startPTS.
     BOOL _anchored;
     double _startUptime;
@@ -76,6 +115,7 @@ typedef struct {
         _primeQueue = dispatch_queue_create("com.vcamplus.msd.prime", DISPATCH_QUEUE_SERIAL);
         _lock = OS_UNFAIR_LOCK_INIT;
         _readerLock = OS_UNFAIR_LOCK_INIT;
+        _censusLock = OS_UNFAIR_LOCK_INIT;
         _frameInterval = kFrameInterval;
         _clipFirstPTS = kCMTimeInvalid;
     }
@@ -107,6 +147,7 @@ typedef struct {
     _asset = nil; _track = nil;      // reload on next start (handles same-path replacement)
     _clipFirstPTS = kCMTimeInvalid;
     _loopBase = 0; _lastTimelinePTS = 0;
+    _loopFrames = 0; _loopDistinct = 0; _loopMaxRunSec = 0; _lastDecHash = 0;
 
     os_unfair_lock_lock(&_lock);
     for (int i = 0; i < VP_RING; i++) {
@@ -307,6 +348,59 @@ typedef struct {
 - (uint64_t)seamCount     { return atomic_load_explicit(&_seamCount, memory_order_relaxed); }
 - (int)ringFill { os_unfair_lock_lock(&_lock); int c = _count; os_unfair_lock_unlock(&_lock); return c; }
 
+- (VCamLoopCensus)lastLoopCensus {
+    os_unfair_lock_lock(&_censusLock);
+    VCamLoopCensus c = _census;
+    os_unfair_lock_unlock(&_censusLock);
+    return c;
+}
+
+// Fold one decoded frame into the current loop's content census (decode thread only). Tracks how
+// many frames carry NEW content vs repeat the previous frame's pixels, and the span of the longest
+// identical-content run -- so a clip whose tail (or any segment) holds still shows up precisely.
+- (void)censusFrame:(CVPixelBufferRef)pb clipSec:(double)clipSec {
+    uint64_t hsh = vp_cheapFrameHash(pb);
+    if (_loopFrames == 0) {                   // first frame of a fresh loop
+        _loopFirstClipSec = clipSec;
+        _runStartClipSec = clipSec;
+        _loopDistinct = 1;
+        _loopMaxRunSec = 0; _loopMaxRunStartSec = clipSec; _loopMaxRunEndSec = clipSec;
+    } else if (hsh != _lastDecHash) {         // content changed -> the previous identical run ended
+        double runLen = _loopLastClipSec - _runStartClipSec;
+        if (runLen > _loopMaxRunSec) {
+            _loopMaxRunSec = runLen; _loopMaxRunStartSec = _runStartClipSec; _loopMaxRunEndSec = _loopLastClipSec;
+        }
+        _runStartClipSec = clipSec;
+        _loopDistinct++;
+    }
+    _lastDecHash = hsh;
+    _loopLastClipSec = clipSec;
+    _loopFrames++;
+}
+
+// Close out the loop that just hit EOF and publish its census for the rolling log. The run that
+// reaches the final frame is the clip's TAIL run -- the loop-restart dupe source.
+- (void)finalizeLoopCensus {
+    if (_loopFrames == 0) return;
+    double tailRun = _loopLastClipSec - _runStartClipSec;   // run that includes the clip's last frame
+    if (tailRun > _loopMaxRunSec) {
+        _loopMaxRunSec = tailRun; _loopMaxRunStartSec = _runStartClipSec; _loopMaxRunEndSec = _loopLastClipSec;
+    }
+    VCamLoopCensus c;
+    c.frames         = _loopFrames;
+    c.distinct       = _loopDistinct;
+    c.durSec         = (_loopLastClipSec - _loopFirstClipSec) + _frameInterval;
+    c.maxRunSec      = _loopMaxRunSec;
+    c.maxRunStartSec = _loopMaxRunStartSec;
+    c.maxRunEndSec   = _loopMaxRunEndSec;
+    c.tailRunSec     = tailRun;
+    os_unfair_lock_lock(&_censusLock);
+    c.seq = _census.seq + 1;
+    _census = c;
+    os_unfair_lock_unlock(&_censusLock);
+    _loopFrames = 0; _loopDistinct = 0; _loopMaxRunSec = 0;  // reset accumulators for the next loop
+}
+
 // Read the shared anchor (set by the consumer on first use). Returns NO until playback has started.
 - (BOOL)anchorUptime:(double *)u pts:(double *)p {
     os_unfair_lock_lock(&_lock);
@@ -339,6 +433,7 @@ typedef struct {
 
             CMSampleBufferRef sb = [_output copyNextSampleBuffer];
             if (!sb) {                                   // EOF: continue the timeline into next loop
+                [self finalizeLoopCensus];               // publish this loop's content census
                 _loopBase = _lastTimelinePTS + _frameInterval;
                 [_reader cancelReading]; _reader = nil; _output = nil;
                 atomic_fetch_add_explicit(&_seamCount, 1, memory_order_relaxed);
@@ -363,7 +458,10 @@ typedef struct {
             _lastTimelinePTS = timeline;
 
             CVImageBufferRef pb = CMSampleBufferGetImageBuffer(sb);
-            if (pb) [self pushFrame:pb time:timeline];
+            if (pb) {
+                [self pushFrame:pb time:timeline];
+                [self censusFrame:pb clipSec:(framePTS - clipOrigin)];
+            }
             CFRelease(sb);
 
             // Pace production to stay ~kLeadSeconds ahead of the playhead (once anchored). Keeps the

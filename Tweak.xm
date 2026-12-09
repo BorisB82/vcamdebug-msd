@@ -137,7 +137,7 @@ static void vcamplus_msd_init(void) {
     @autoreleasepool {
         NSString *proc = NSProcessInfo.processInfo.processName;
         if (![proc isEqualToString:@"mediaserverd"]) return;
-        NSLog(@"[vcam-msd] LOADED in mediaserverd (build 0.9.19, DIAGNOSTIC: cDist/s = source frames that actually CHANGE content/sec, to tell a clip with duplicate frames from a pipeline dup; no behavior change)");
+        NSLog(@"[vcam-msd] LOADED in mediaserverd (build 0.9.20, DIAGNOSTIC: per-loop CLIP census line (frames/distinct/dupes + tail & longest static-run position in the clip); confirms the residual dupes are the clip's static tail, not the pipeline; no behavior change)");
         NSLog(@"[vcam-msd] To activate: touch /var/mobile/Media/DCIM/vcam_msd_active");
         NSLog(@"[vcam-msd] Stats: /var/mobile/Media/DCIM/vcam_msd_stats.txt (every 5s)");
         (void)[VCamCore shared];
