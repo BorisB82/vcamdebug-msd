@@ -33,6 +33,36 @@ static const double kVCamGeomIdleFreeSec = 3.0;
 // interval and the pump fell behind. ~22ms leaves headroom for the camera pipeline + the copy.
 static const double kVCamRenderBudgetSec = 0.022;
 
+// Cheap content fingerprint of a source frame: FNV-1a over a sparse sample (~1KB) of the luma
+// (or packed) plane. Diagnostic only: lets us separate "distinct source NUMBER" (frameCounter,
+// which our pipeline counts everywhere) from "distinct source CONTENT" (pixels actually changed).
+// If the clip holds a run of identical frames, these diverge -- the consumer's pixel-hash counts
+// those as repeats that our number-based counters never see. Runs on the render queue, read-only.
+static uint64_t vcam_cheapFrameHash(CVPixelBufferRef pb) {
+    if (CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) return 0;
+    uint64_t h = 1469598103934665603ULL;   // FNV-1a offset basis
+    const uint8_t *base; size_t rowBytes, rows;
+    if (CVPixelBufferIsPlanar(pb)) {
+        base = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+        rowBytes = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+        rows = CVPixelBufferGetHeightOfPlane(pb, 0);
+    } else {
+        base = CVPixelBufferGetBaseAddress(pb);
+        rowBytes = CVPixelBufferGetBytesPerRow(pb);
+        rows = CVPixelBufferGetHeight(pb);
+    }
+    if (base && rowBytes && rows) {
+        size_t rowStep = rows > 64 ? rows / 64 : 1;          // ~64 rows x ~16 cols = ~1KB sampled
+        size_t colStep = rowBytes > 16 ? rowBytes / 16 : 1;
+        for (size_t y = 0; y < rows; y += rowStep) {
+            const uint8_t *row = base + y * rowBytes;
+            for (size_t x = 0; x < rowBytes; x += colStep) { h ^= row[x]; h *= 1099511628211ULL; }
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+    return h;
+}
+
 static BOOL vcam_cpuCopyPixelBuffer(CVPixelBufferRef src, CVPixelBufferRef dst) {
     if (CVPixelBufferLockBaseAddress(src, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) return NO;
     if (CVPixelBufferLockBaseAddress(dst, 0) != kCVReturnSuccess) {
@@ -98,6 +128,8 @@ static BOOL vcam_cpuCopyPixelBuffer(CVPixelBufferRef src, CVPixelBufferRef dst) 
     _Atomic uint64_t _renderCount, _renderTotalNs, _renderMaxNs, _hitCount, _failCount;
     _Atomic uint64_t _renderPasses;     // source frames that rendered >=1 geometry
     _Atomic uint64_t _emitDistinctTotal; // distinct src frames actually delivered (all geometries)
+    _Atomic uint64_t _srcContentDistinct; // distinct-by-CONTENT source frames (clip-duplicate detector)
+    uint64_t _lastSrcHash;              // last source content hash (render-queue only, no lock)
     _Atomic uint64_t _maxGeomsPerPass;  // peak geometries rendered in one source frame
     NSUInteger _rrCursor;               // round-robin cursor over secondary geometries
 }
@@ -226,6 +258,14 @@ static BOOL vcam_cpuCopyPixelBuffer(CVPixelBufferRef src, CVPixelBufferRef dst) 
 - (void)renderSource:(CVPixelBufferRef)src srcID:(uint64_t)srcID time:(double)t {
     if (!src) return;
 
+    // Distinct-by-CONTENT counter (diagnostic): does the source actually change frame-to-frame, or
+    // does the clip hold identical frames? Compared against the number-based counters downstream.
+    uint64_t sh = vcam_cheapFrameHash(src);
+    if (sh != _lastSrcHash) {
+        _lastSrcHash = sh;
+        atomic_fetch_add_explicit(&_srcContentDistinct, 1, memory_order_relaxed);
+    }
+
     // Render only geometries emitted-to recently, but KEEP all entries so the diagnostic report
     // survives the camera app being backgrounded (retiring entries erased the report). A
     // backgrounded app stops emitting, so its surfaces age out of this set within 2s and the
@@ -319,6 +359,7 @@ static BOOL vcam_cpuCopyPixelBuffer(CVPixelBufferRef src, CVPixelBufferRef dst) 
 - (uint64_t)vtOkTotal     { return atomic_load_explicit(&_vtOkTotal, memory_order_relaxed); }
 - (uint64_t)ciTotal       { return atomic_load_explicit(&_ciTotal, memory_order_relaxed); }
 - (uint64_t)emitDistinctTotal { return atomic_load_explicit(&_emitDistinctTotal, memory_order_relaxed); }
+- (uint64_t)srcContentDistinct { return atomic_load_explicit(&_srcContentDistinct, memory_order_relaxed); }
 - (int)rotationDegrees    { return atomic_load_explicit(&_rotation, memory_order_relaxed); }
 
 - (BOOL)copyFrameForPlayhead:(double)playhead into:(CVPixelBufferRef)dst {

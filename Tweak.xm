@@ -137,7 +137,7 @@ static void vcamplus_msd_init(void) {
     @autoreleasepool {
         NSString *proc = NSProcessInfo.processInfo.processName;
         if (![proc isEqualToString:@"mediaserverd"]) return;
-        NSLog(@"[vcam-msd] LOADED in mediaserverd (build 0.9.18, async loop-reader prime: next-loop reader built OFF the decode thread so the seam swap never pauses frame production -> kills the loop-restart repeat burst; eDist/s in log)");
+        NSLog(@"[vcam-msd] LOADED in mediaserverd (build 0.9.19, DIAGNOSTIC: cDist/s = source frames that actually CHANGE content/sec, to tell a clip with duplicate frames from a pipeline dup; no behavior change)");
         NSLog(@"[vcam-msd] To activate: touch /var/mobile/Media/DCIM/vcam_msd_active");
         NSLog(@"[vcam-msd] Stats: /var/mobile/Media/DCIM/vcam_msd_stats.txt (every 5s)");
         (void)[VCamCore shared];

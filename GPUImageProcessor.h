@@ -36,6 +36,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (uint64_t)vtOkTotal;   // renders via the fast VT path
 - (uint64_t)ciTotal;     // renders via the slow CoreImage fallback
 - (uint64_t)emitDistinctTotal;  // distinct src frames actually delivered to emits (all geometries)
+- (uint64_t)srcContentDistinct; // distinct-by-CONTENT source frames (clip-duplicate detector)
 - (int)rotationDegrees;  // current rotation applied to renders
 
 @end
