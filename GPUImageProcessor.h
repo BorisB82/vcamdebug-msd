@@ -24,6 +24,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 // Diagnostic: per-geometry emit/render counts (which buffer sizes the pipeline emits).
 - (NSString *)geometryReport;
+- (nullable NSString *)liveGeometryRatesLine;  // per-geometry per-second rates for the rolling log
 
 - (uint64_t)vtCallCount;
 - (uint64_t)vtTotalNs;

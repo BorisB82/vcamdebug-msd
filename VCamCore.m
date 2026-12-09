@@ -390,6 +390,11 @@ static inline BOOL vcam_isLossyDestination(OSType fmt) {
             }
         }
 
+        // Per-geometry per-second rates: localizes which consumer surface loses distinct frames
+        // (e.g. a rotated CoreImage BGRA geometry delivering < cDist/s while a VT one stays at 30).
+        NSString *geomLine = [_gpuProcessor liveGeometryRatesLine];
+        if (geomLine) [_logLines addObject:geomLine];
+
         if (_logLines.count > 3000) [_logLines removeObjectsInRange:NSMakeRange(0, _logLines.count - 3000)];
         NSString *blob = [@"=== vcam-msd rolling log (1 line/sec; decodeFps=into ring, contentFps=distinct selected) ===\n"
                           stringByAppendingString:[_logLines componentsJoinedByString:@"\n"]];

@@ -108,6 +108,9 @@ static BOOL vcam_cpuCopyPixelBuffer(CVPixelBufferRef src, CVPixelBufferRef dst) 
     uint64_t vtOk;              // renders via the fast VT path
     uint64_t ciFb;              // renders via the slow CoreImage fallback (VT couldn't do it)
     int vtState;                // 0=unknown, 1=VT-capable (fast ~1-2ms), 2=CI-only (slow ~14ms)
+    // Snapshots for per-second rate reporting (read once/sec from the stats timer thread).
+    uint64_t snapEmits, snapEmitDistinct, snapRenders;
+    double   snapTime;
 }
 @end
 @implementation VCamGeom
@@ -354,6 +357,34 @@ static BOOL vcam_cpuCopyPixelBuffer(CVPixelBufferRef src, CVPixelBufferRef dst) 
     }];
     os_unfair_lock_unlock(&_lock);
     return s;
+}
+
+// Compact per-geometry per-second rates for the rolling log -- the decisive view of WHERE distinct
+// frames are lost. deliv = distinct source frames this geometry's EMIT actually showed (its own
+// consumer content-fps); rend = GPU renders; emit = hook calls. A geometry whose deliv sits below
+// cDist/s is dropping distinct frames on its own render/copy path (e.g. the slow rotated CoreImage
+// path), which aggregate counters can't localize. Called ~1/sec; computes deltas since last call.
+- (NSString *)liveGeometryRatesLine {
+    double now = [self nowSec];
+    int rotNow = atomic_load_explicit(&_rotation, memory_order_relaxed);
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    os_unfair_lock_lock(&_lock);
+    [_geoms enumerateKeysAndObjectsUsingBlock:^(NSString *k, VCamGeom *g, BOOL *stop) {
+        if (now - g->lastSeen > 2.0) return;                 // only geometries currently emitting
+        double dt  = g->snapTime > 0 ? (now - g->snapTime) : 0.0;
+        double dlv = dt > 0 ? (double)(g->emitDistinct - g->snapEmitDistinct) / dt : 0.0;
+        double rnd = dt > 0 ? (double)(g->renders      - g->snapRenders)      / dt : 0.0;
+        double emt = dt > 0 ? (double)(g->emits        - g->snapEmits)        / dt : 0.0;
+        g->snapEmits = g->emits; g->snapEmitDistinct = g->emitDistinct; g->snapRenders = g->renders; g->snapTime = now;
+        char fcc[5] = {0};
+        fcc[0]=(g->fmt>>24)&0xff; fcc[1]=(g->fmt>>16)&0xff; fcc[2]=(g->fmt>>8)&0xff; fcc[3]=g->fmt&0xff;
+        const char *path = (rotNow != 0 || g->vtState == 2) ? "ci" : (g->vtState == 1 ? "vt" : "??");
+        [parts addObject:[NSString stringWithFormat:@"%zux%zu'%s'%s deliv=%.0f rend=%.0f emit=%.0f",
+            g->w, g->h, fcc, path, dlv, rnd, emt]];
+    }];
+    os_unfair_lock_unlock(&_lock);
+    if (parts.count == 0) return nil;
+    return [@"    GEOM " stringByAppendingString:[parts componentsJoinedByString:@" | "]];
 }
 
 - (uint64_t)vtOkTotal     { return atomic_load_explicit(&_vtOkTotal, memory_order_relaxed); }
