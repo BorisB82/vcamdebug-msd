@@ -135,6 +135,13 @@ static BOOL vcam_cpuCopyPixelBuffer(CVPixelBufferRef src, CVPixelBufferRef dst) 
     uint64_t _lastSrcHash;              // last source content hash (render-queue only, no lock)
     _Atomic uint64_t _maxGeomsPerPass;  // peak geometries rendered in one source frame
     NSUInteger _rrCursor;               // round-robin cursor over secondary geometries
+
+    // Rotate-once intermediate: when rotating, the source is rotated ONE time into this shared 420f
+    // buffer per source frame, then every geometry does the fast VT scale+convert from it -- instead
+    // of each geometry rotating independently via CoreImage (which starved large 1080p geometries
+    // under the per-frame render budget). Only touched on _renderQueue. See -rotatedSource:rot:.
+    CVPixelBufferRef _rotSrc;
+    size_t _rotSrcW, _rotSrcH;
 }
 
 - (instancetype)init {
@@ -156,6 +163,7 @@ static BOOL vcam_cpuCopyPixelBuffer(CVPixelBufferRef src, CVPixelBufferRef dst) 
 - (void)dealloc {
     if (_cs) CGColorSpaceRelease(_cs);
     if (_vt) { VTPixelTransferSessionInvalidate(_vt); CFRelease(_vt); }
+    if (_rotSrc) CFRelease(_rotSrc);
 }
 
 // Lazily create the shared pixel-transfer session. Only ever touched on _renderQueue (serial),
@@ -183,10 +191,9 @@ static BOOL vcam_cpuCopyPixelBuffer(CVPixelBufferRef src, CVPixelBufferRef dst) 
     return (double)(mach_absolute_time() * _tb.numer / _tb.denom) / 1.0e9;
 }
 
-- (BOOL)renderImage:(CIImage *)srcImg into:(CVPixelBufferRef)buf w:(size_t)w h:(size_t)h {
+- (BOOL)renderImage:(CIImage *)srcImg into:(CVPixelBufferRef)buf w:(size_t)w h:(size_t)h rot:(int)rot {
     @try {
         CIImage *img = srcImg;
-        int rot = atomic_load_explicit(&_rotation, memory_order_relaxed);
         CGImagePropertyOrientation o = kCGImagePropertyOrientationUp;
         if      (rot == 90)  o = kCGImagePropertyOrientationRight;
         else if (rot == 180) o = kCGImagePropertyOrientationDown;
@@ -204,11 +211,45 @@ static BOOL vcam_cpuCopyPixelBuffer(CVPixelBufferRef src, CVPixelBufferRef dst) 
     } @catch (id ex) { NSLog(@"[vcam-msd] render exception: %@", ex); return NO; }
 }
 
+// Rotate the source frame ONCE into a shared 420f intermediate at the rotated dimensions (no scale).
+// Returns the intermediate (owned by us, valid until the next call) or NULL on failure. One CoreImage
+// op per source frame, replacing N per-geometry rotations; downstream geometries then VT-transfer
+// from it on the fast path. Called only on _renderQueue, so the buffer needs no lock.
+- (CVPixelBufferRef)rotatedSource:(CVPixelBufferRef)src rot:(int)rot {
+    size_t sw = CVPixelBufferGetWidth(src), sh = CVPixelBufferGetHeight(src);
+    BOOL swap = (rot == 90 || rot == 270);
+    size_t rw = swap ? sh : sw, rh = swap ? sw : sh;
+    if (!_rotSrc || _rotSrcW != rw || _rotSrcH != rh) {
+        if (_rotSrc) { CFRelease(_rotSrc); _rotSrc = NULL; }
+        NSDictionary *attrs = @{ (NSString *)kCVPixelBufferIOSurfacePropertiesKey : @{} };
+        if (CVPixelBufferCreate(kCFAllocatorDefault, rw, rh,
+                                kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                                (__bridge CFDictionaryRef)attrs, &_rotSrc) != kCVReturnSuccess) {
+            _rotSrc = NULL; return NULL;
+        }
+        _rotSrcW = rw; _rotSrcH = rh;
+    }
+    @try {
+        CIImage *img = [CIImage imageWithCVPixelBuffer:src];
+        if (!img) return NULL;
+        CGImagePropertyOrientation o = kCGImagePropertyOrientationUp;
+        if      (rot == 90)  o = kCGImagePropertyOrientationRight;
+        else if (rot == 180) o = kCGImagePropertyOrientationDown;
+        else if (rot == 270) o = kCGImagePropertyOrientationLeft;
+        if (o != kCGImagePropertyOrientationUp) img = [img imageByApplyingCGOrientation:o];
+        CGRect e = img.extent;
+        if (e.origin.x != 0 || e.origin.y != 0)
+            img = [img imageByApplyingTransform:CGAffineTransformMakeTranslation(-e.origin.x, -e.origin.y)];
+        [_ci render:img toCVPixelBuffer:_rotSrc bounds:CGRectMake(0, 0, rw, rh) colorSpace:_cs];
+        return _rotSrc;
+    } @catch (id ex) { NSLog(@"[vcam-msd] rotate exception: %@", ex); return NULL; }
+}
+
 // Render the source frame into one geometry's next ring slot, tagged with its timeline time, and
 // advance the ring head. Returns YES if a frame was rendered. Called only from renderSource:.
 // Fast path: VTPixelTransferSession (dedicated hw, ~1-2ms) for scale+convert, crop-to-fill. Falls
 // back to the CoreImage path only for rotation, or if VT can't handle a format/transfer.
-- (BOOL)renderGeom:(VCamGeom *)g src:(CVPixelBufferRef)src srcID:(uint64_t)srcID time:(double)t {
+- (BOOL)renderGeom:(VCamGeom *)g src:(CVPixelBufferRef)src srcID:(uint64_t)srcID time:(double)t rotApplied:(BOOL)rotApplied {
     os_unfair_lock_lock(&_lock);
     int idx = g->rhead;
     CVPixelBufferRef buf = g->rbuf[idx];
@@ -226,13 +267,16 @@ static BOOL vcam_cpuCopyPixelBuffer(CVPixelBufferRef src, CVPixelBufferRef dst) 
     uint64_t r0 = mach_absolute_time();
     BOOL ok = NO, usedVT = NO;
     int rot = atomic_load_explicit(&_rotation, memory_order_relaxed);
-    if (rot == 0) {   // VTPixelTransfer does scale+convert (fast); it does NOT rotate
+    // VT does scale+convert (fast) but not rotation. It's usable when there's no rotation, OR when
+    // the caller already rotated the source for us (rotApplied) -- then src is in final orientation.
+    if (rot == 0 || rotApplied) {
         VTPixelTransferSessionRef s = [self vtSession];
         if (s) { ok = (VTPixelTransferSessionTransferImage(s, src, buf) == noErr); usedVT = ok; }
     }
-    if (!ok) {         // rotation, or a dst format VT rejected -> slow CoreImage path
+    if (!ok) {         // a dst format VT rejected (e.g. private pf20/p420) -> CoreImage path. The
+                       // source is already rotated when rotApplied, so don't rotate again (rot=0).
         CIImage *srcImg = [CIImage imageWithCVPixelBuffer:src];
-        if (srcImg) ok = [self renderImage:srcImg into:buf w:w h:h];
+        if (srcImg) ok = [self renderImage:srcImg into:buf w:w h:h rot:(rotApplied ? 0 : rot)];
     }
     if (!ok) { atomic_fetch_add_explicit(&_failCount, 1, memory_order_relaxed); return NO; }
     if (usedVT) atomic_fetch_add_explicit(&_vtOkTotal, 1, memory_order_relaxed);
@@ -251,9 +295,10 @@ static BOOL vcam_cpuCopyPixelBuffer(CVPixelBufferRef src, CVPixelBufferRef dst) 
     if (g->rcount < VCAM_READY_RING) g->rcount++;
     g->renders++;
     if (usedVT) g->vtOk++; else g->ciFb++;
-    // Classify fast vs slow for the scheduler. Only meaningful when not rotating: rotation
-    // forces every geometry onto CoreImage, which is not a property of the geometry's format.
-    if (rot == 0) g->vtState = usedVT ? 1 : 2;
+    // Classify fast vs slow for the scheduler. Valid whenever the source was in final orientation
+    // for this render (no rotation, or we pre-rotated): then VT-capability is a real property of
+    // the geometry's format. (Under per-geometry rotation it wouldn't be, so we skip it there.)
+    if (rot == 0 || rotApplied) g->vtState = usedVT ? 1 : 2;
     os_unfair_lock_unlock(&_lock);
     return YES;
 }
@@ -298,17 +343,32 @@ static BOOL vcam_cpuCopyPixelBuffer(CVPixelBufferRef src, CVPixelBufferRef dst) 
     // ~15 even though its own transfer was cheap. Now: render ALL fast geometries every source
     // frame unconditionally, then let the slow ones share the leftover budget round-robin.
     int rotNow = atomic_load_explicit(&_rotation, memory_order_relaxed);
+
+    // Rotate-once: when rotating, rotate the source a single time into a shared 420f intermediate,
+    // then every geometry VT-transfers from it on the fast path. This is the whole reason large
+    // 1080p geometries were starved under rotation -- each used to rotate independently via
+    // CoreImage, and three of those couldn't fit the per-frame budget. If the rotate fails, fall
+    // back to the old per-geometry CoreImage behavior (src unrotated, preRot=NO).
+    CVPixelBufferRef effSrc = src;
+    BOOL preRot = NO;
+    if (rotNow != 0) {
+        CVPixelBufferRef r = [self rotatedSource:src rot:rotNow];
+        if (r) { effSrc = r; preRot = YES; }
+    }
+
     NSMutableArray<VCamGeom *> *fast = [NSMutableArray array];
     NSMutableArray<VCamGeom *> *slow = [NSMutableArray array];
     for (VCamGeom *g in live) {
-        if (rotNow != 0 || g->vtState == 2) [slow addObject:g];   // CI-only (slow)
-        else                                 [fast addObject:g];   // VT-capable or unprobed
+        // CI-only (slow) if the format itself is VT-incapable, or we're rotating per-geometry
+        // (preRot failed). With preRot, rotation is no longer a reason to be slow.
+        BOOL ci = (g->vtState == 2) || (rotNow != 0 && !preRot);
+        if (ci) [slow addObject:g]; else [fast addObject:g];
     }
 
     uint64_t renderedThisPass = 0;
     // 1) Every fast geometry, unconditionally -- they're cheap and must stay at full rate.
     for (VCamGeom *g in fast)
-        if ([self renderGeom:g src:src srcID:srcID time:t]) renderedThisPass++;
+        if ([self renderGeom:g src:effSrc srcID:srcID time:t rotApplied:preRot]) renderedThisPass++;
 
     // 2) Slow geometries under the remaining budget, round-robin. At least one renders per
     //    pass (so none starves forever); the rest only while the budget lasts.
@@ -318,7 +378,7 @@ static BOOL vcam_cpuCopyPixelBuffer(CVPixelBufferRef src, CVPixelBufferRef dst) 
         NSUInteger start = _rrCursor % ns;
         for (NSUInteger i = 0; i < ns; i++) {
             if (i > 0 && [self nowSec] >= budgetEnd) break;   // always do at least slow[start]
-            if ([self renderGeom:slow[(start + i) % ns] src:src srcID:srcID time:t]) renderedThisPass++;
+            if ([self renderGeom:slow[(start + i) % ns] src:effSrc srcID:srcID time:t rotApplied:preRot]) renderedThisPass++;
         }
         _rrCursor = (start + 1) % ns;   // advance one slow geometry per pass
     }

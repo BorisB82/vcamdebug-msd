@@ -137,7 +137,7 @@ static void vcamplus_msd_init(void) {
     @autoreleasepool {
         NSString *proc = NSProcessInfo.processInfo.processName;
         if (![proc isEqualToString:@"mediaserverd"]) return;
-        NSLog(@"[vcam-msd] LOADED in mediaserverd (build 0.9.21, DIAGNOSTIC: per-loop CLIP census + per-geometry GEOM rates (deliv/rend/emit per sec, vt/ci path) in the rolling log, to localize which consumer surface loses distinct frames on the rotated/CoreImage path; no behavior change)");
+        NSLog(@"[vcam-msd] LOADED in mediaserverd (build 0.9.22, FIX: rotate-once -- when rotating, rotate the source a single time into a shared 420f buffer, then every geometry uses the fast VT path instead of each rotating via CoreImage. Fixes rotated 1080p starvation (rend 10-20 -> 30). Gated on rot!=0; non-rotated path unchanged. GEOM/CLIP diagnostics retained)");
         NSLog(@"[vcam-msd] To activate: touch /var/mobile/Media/DCIM/vcam_msd_active");
         NSLog(@"[vcam-msd] Stats: /var/mobile/Media/DCIM/vcam_msd_stats.txt (every 5s)");
         (void)[VCamCore shared];
