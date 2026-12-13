@@ -12,7 +12,7 @@ local mp4. Target: iOS 15–16.x, arm64e, **RootHide** Dopamine jailbreak.
    `.github/workflows/build.yml` are all at the top level — NOT nested in a
    subfolder, or Actions won't find the workflow and `make` won't find the Makefile).
 2. Push to `main`, or Actions tab -> "Build VCamPlus MSD (roothide)" -> Run workflow.
-3. macos-14 runner, ~5 min. If it fails on the Theos clone or SDK download,
+3. macos-15 runner, ~5 min. If it fails on the Theos clone or SDK download,
    just re-run (transient network).
 4. Download the **`vcamplus-msd-roothide-deb`** artifact (zip) -> unzip -> `.deb`.
 
@@ -51,11 +51,13 @@ literal paths; it does NOT use `jbroot()`.
 
 - Must be named exactly `vcam.mp4` (hardcoded). Container is read by content, so
   a `.mov` renamed to `vcam.mp4` decodes fine.
-- **No rotation/orientation handling.** `AVAssetReader` decodes stored pixels and
-  the tweak ignores the track `preferredTransform`, so clips carrying a rotation
-  matrix (typical phone recordings) appear rotated. Normalize first (bake
-  rotation into pixels, reset matrix):
-  `ffmpeg -i in.mov -c:v libx264 -pix_fmt yuv420p -metadata:s:v:0 rotate=0 vcam.mp4`
+- **Orientation.** `AVAssetReader` decodes stored pixels and ignores the track
+  `preferredTransform`, so clips carrying a rotation matrix (typical phone recordings) appear
+  rotated. Two options: (a) bake rotation into the pixels when encoding
+  `ffmpeg -i in.mov -c:v libx264 -pix_fmt yuv420p -metadata:s:v:0 rotate=0 vcam.mp4`, or
+  (b) set `"rotation": 90|180|270` in `vcam_msd.plist` — the processor applies it with the
+  efficient rotate-once path (see [ARCHITECTURE.md](ARCHITECTURE.md) §3d). Baking in is
+  slightly cheaper at runtime; the config key is handier for quick tests.
 - Aspect handling is a single fixed `CropSourceToCleanAperture` scale (no
   letterbox/offset controls). Match the source aspect to the consumer geometry.
 
