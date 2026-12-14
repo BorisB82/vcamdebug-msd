@@ -69,7 +69,7 @@ therefore sum across surfaces — always reason per-geometry when diagnosing.
 | `VCamActivator/` | libactivator action to toggle the vcam. |
 | `VCamRecCC/` | Control Center toggle module for the recorder. |
 | `CamProbe/` | Diagnostic consumer app: opens the camera, measures delivered vs **distinct** (pixel-hashed) frame rate, repeats, drops, stutter. Ground truth for "what a real app sees." |
-| `SIMProbe/` | Simulator/host-side probe variant. |
+| `SIMProbe/` | Unrelated to the camera pipeline: a **SIM/cellular-identity probe** (`com.borisb.simprobe`). Gathers every SIM value the device exposes — ICCID, IMSI, phone number, carrier/MCC-MNC, radio tech — each labelled by the access tier a normal sandboxed app would have (public CoreTelephony vs framework-randomized placeholder vs root-only CommCenter/MobileGestalt). On-device privacy research. |
 
 ---
 

@@ -41,5 +41,6 @@ Optional runtime config in `/var/mobile/Media/DCIM/vcam_msd.plist`:
 looping) · `GPUImageProcessor` (per-geometry VT/CoreImage renderer, rotate-once) ·
 `NDIShmSource` + `VCamNDId` (live NDI via shared memory) · `VCamRecorder` (HEVC capture of the
 real feed) · `VCamControl` (on-device app) · `VCamActivator` (libactivator) · `VCamRecCC`
-(Control Center toggle) · `CamProbe` / `SIMProbe` (diagnostic consumers). See
+(Control Center toggle) · `CamProbe` (diagnostic camera consumer). `SIMProbe` is a
+standalone SIM/cellular-identity privacy probe, unrelated to the camera pipeline. See
 [ARCHITECTURE.md](ARCHITECTURE.md) for each.
