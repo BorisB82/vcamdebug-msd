@@ -22,6 +22,24 @@ NS_ASSUME_NONNULL_BEGIN
 // Rotation applied during the render, in degrees clockwise: 0, 90, 180, or 270.
 - (void)setRotationDegrees:(int)degrees;
 
+// Media transform applied during the render. zoom: 1.0 = crop-to-fill (default); <1 shrinks the
+// media so empty margins show the background; >1 crops in further. panX/panY in [-1,1] shift the
+// media's center by up to half a frame (+x right, +y up). Identity (zoom 1, pan 0) keeps the fast
+// VT path; any non-identity value routes through CoreImage (like rotation).
+- (void)setTransformZoom:(double)zoom panX:(double)panX panY:(double)panY;
+- (double)zoom;
+- (double)panX;
+- (double)panY;
+
+// Incremental controls for the floating HUD (each button press nudges one step, clamped).
+- (void)nudgeZoom:(double)delta;
+- (void)nudgePanX:(double)dx panY:(double)dy;
+- (void)resetTransform;
+
+// Fill shown in the margins when zoomed out (zoom<1). nil/empty = black. Otherwise an image file
+// loaded once and scaled to cover the frame.
+- (void)setBackgroundImagePath:(nullable NSString *)path;
+
 // Diagnostic: per-geometry emit/render counts (which buffer sizes the pipeline emits).
 - (NSString *)geometryReport;
 - (nullable NSString *)liveGeometryRatesLine;  // per-geometry per-second rates for the rolling log

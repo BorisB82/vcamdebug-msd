@@ -127,6 +127,12 @@ static BOOL vcam_cpuCopyPixelBuffer(CVPixelBufferRef src, CVPixelBufferRef dst) 
     mach_timebase_info_data_t _tb;
 
     _Atomic int _rotation;
+    // Media transform (scaled ints so they're lock-free: milli-units). zoom*1000 (1000 = fill),
+    // pan*1000 in [-1000,1000]. Read on the render queue, written from the control queue.
+    _Atomic int _zoomMilli;          // 0 is treated as the 1000 default (so a zeroed struct = identity)
+    _Atomic int _panXMilli, _panYMilli;
+    CIImage *_bgImage;               // background fill (zoomed-out margins); nil = black. Guarded by _lock.
+    NSString *_bgPath;               // path _bgImage was loaded from (so we only reload on change).
     _Atomic uint64_t _vtOkTotal, _ciTotal;   // fast-path vs CoreImage-fallback render totals
     _Atomic uint64_t _renderCount, _renderTotalNs, _renderMaxNs, _hitCount, _failCount;
     _Atomic uint64_t _renderPasses;     // source frames that rendered >=1 geometry
@@ -187,6 +193,56 @@ static BOOL vcam_cpuCopyPixelBuffer(CVPixelBufferRef src, CVPixelBufferRef dst) 
     atomic_store_explicit(&_rotation, ((degrees % 360) + 360) % 360, memory_order_relaxed);
 }
 
+// --- Media transform (zoom / pan / background) ---
+
+static inline int vp_clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+- (double)zoom {
+    int z = atomic_load_explicit(&_zoomMilli, memory_order_relaxed);
+    return (z == 0 ? 1000 : z) / 1000.0;   // 0 == uninitialized == identity
+}
+- (double)panX { return atomic_load_explicit(&_panXMilli, memory_order_relaxed) / 1000.0; }
+- (double)panY { return atomic_load_explicit(&_panYMilli, memory_order_relaxed) / 1000.0; }
+
+// True when the transform is anything other than identity — then rendering must go through the
+// CoreImage path (VT can't zoom/pan/letterbox), exactly like rotation.
+- (BOOL)transformActive {
+    int z = atomic_load_explicit(&_zoomMilli, memory_order_relaxed);
+    if (z != 0 && z != 1000) return YES;
+    return atomic_load_explicit(&_panXMilli, memory_order_relaxed) != 0 ||
+           atomic_load_explicit(&_panYMilli, memory_order_relaxed) != 0;
+}
+
+- (void)setTransformZoom:(double)zoom panX:(double)panX panY:(double)panY {
+    atomic_store_explicit(&_zoomMilli, vp_clampi((int)lround(zoom * 1000.0), 200, 4000), memory_order_relaxed);
+    atomic_store_explicit(&_panXMilli, vp_clampi((int)lround(panX * 1000.0), -1000, 1000), memory_order_relaxed);
+    atomic_store_explicit(&_panYMilli, vp_clampi((int)lround(panY * 1000.0), -1000, 1000), memory_order_relaxed);
+}
+- (void)nudgeZoom:(double)delta {
+    [self setTransformZoom:[self zoom] + delta panX:[self panX] panY:[self panY]];
+}
+- (void)nudgePanX:(double)dx panY:(double)dy {
+    [self setTransformZoom:[self zoom] panX:[self panX] + dx panY:[self panY] + dy];
+}
+- (void)resetTransform {
+    atomic_store_explicit(&_zoomMilli, 1000, memory_order_relaxed);
+    atomic_store_explicit(&_panXMilli, 0, memory_order_relaxed);
+    atomic_store_explicit(&_panYMilli, 0, memory_order_relaxed);
+}
+
+- (void)setBackgroundImagePath:(NSString *)path {
+    os_unfair_lock_lock(&_lock);
+    if ((path.length == 0 && _bgPath == nil) || (path.length && [path isEqualToString:_bgPath])) {
+        os_unfair_lock_unlock(&_lock); return;   // unchanged
+    }
+    _bgImage = nil; _bgPath = nil;
+    if (path.length) {
+        CIImage *img = [CIImage imageWithContentsOfURL:[NSURL fileURLWithPath:path]];
+        if (img) { _bgImage = img; _bgPath = [path copy]; }
+    }
+    os_unfair_lock_unlock(&_lock);
+}
+
 - (double)nowSec {
     return (double)(mach_absolute_time() * _tb.numer / _tb.denom) / 1.0e9;
 }
@@ -204,8 +260,45 @@ static BOOL vcam_cpuCopyPixelBuffer(CVPixelBufferRef src, CVPixelBufferRef dst) 
             img = [img imageByApplyingTransform:CGAffineTransformMakeTranslation(-e.origin.x, -e.origin.y)];
         e = img.extent;
         if (e.size.width < 1 || e.size.height < 1) return NO;
-        img = [img imageByApplyingTransform:CGAffineTransformMakeScale((CGFloat)w/e.size.width,
-                                                                       (CGFloat)h/e.size.height)];
+
+        if (![self transformActive]) {
+            // Identity transform: exact scale-to-fill (unchanged legacy behavior).
+            img = [img imageByApplyingTransform:CGAffineTransformMakeScale((CGFloat)w/e.size.width,
+                                                                           (CGFloat)h/e.size.height)];
+            [_ci render:img toCVPixelBuffer:buf bounds:CGRectMake(0,0,w,h) colorSpace:_cs];
+            return YES;
+        }
+
+        // Zoom/pan transform: aspect-preserving cover fit x zoom, centered then panned, composited
+        // over a background (black or the configured image) so zoomed-out margins are filled.
+        double sw = e.size.width, sh = e.size.height;
+        double zoom = [self zoom], panX = [self panX], panY = [self panY];
+        double s = fmax((double)w / sw, (double)h / sh) * zoom;   // cover-fit, then zoom
+        double dw = sw * s, dh = sh * s;
+        double cx = w * 0.5 + panX * (w * 0.5);                  // +x right
+        double cy = h * 0.5 + panY * (h * 0.5);                  // +y up (CI origin bottom-left)
+        CGAffineTransform t = CGAffineTransformMakeTranslation(cx - dw * 0.5, cy - dh * 0.5);
+        t = CGAffineTransformScale(t, s, s);
+        img = [img imageByApplyingTransform:t];
+        img = [img imageByCroppingToRect:CGRectMake(0, 0, w, h)];
+
+        CIImage *bg;
+        os_unfair_lock_lock(&_lock);
+        CIImage *bgSrc = _bgImage;
+        os_unfair_lock_unlock(&_lock);
+        if (bgSrc) {
+            CGRect be = bgSrc.extent;
+            if (be.size.width >= 1 && be.size.height >= 1) {
+                double bs = fmax((double)w / be.size.width, (double)h / be.size.height);
+                bg = [bgSrc imageByApplyingTransform:CGAffineTransformMakeScale(bs, bs)];
+                bg = [bg imageByCroppingToRect:CGRectMake(0, 0, w, h)];
+            }
+        }
+        if (!bg) {   // black fill
+            bg = [[CIImage imageWithColor:[CIColor colorWithRed:0 green:0 blue:0 alpha:1]]
+                  imageByCroppingToRect:CGRectMake(0, 0, w, h)];
+        }
+        img = [img imageByCompositingOverImage:bg];
         [_ci render:img toCVPixelBuffer:buf bounds:CGRectMake(0,0,w,h) colorSpace:_cs];
         return YES;
     } @catch (id ex) { NSLog(@"[vcam-msd] render exception: %@", ex); return NO; }
@@ -267,9 +360,10 @@ static BOOL vcam_cpuCopyPixelBuffer(CVPixelBufferRef src, CVPixelBufferRef dst) 
     uint64_t r0 = mach_absolute_time();
     BOOL ok = NO, usedVT = NO;
     int rot = atomic_load_explicit(&_rotation, memory_order_relaxed);
-    // VT does scale+convert (fast) but not rotation. It's usable when there's no rotation, OR when
-    // the caller already rotated the source for us (rotApplied) -- then src is in final orientation.
-    if (rot == 0 || rotApplied) {
+    BOOL xform = [self transformActive];
+    // VT does scale+convert (fast) but not rotation and not zoom/pan. Usable only when there's no
+    // zoom/pan transform AND (no rotation, or the caller pre-rotated the source for us).
+    if (!xform && (rot == 0 || rotApplied)) {
         VTPixelTransferSessionRef s = [self vtSession];
         if (s) { ok = (VTPixelTransferSessionTransferImage(s, src, buf) == noErr); usedVT = ok; }
     }
@@ -295,10 +389,10 @@ static BOOL vcam_cpuCopyPixelBuffer(CVPixelBufferRef src, CVPixelBufferRef dst) 
     if (g->rcount < VCAM_READY_RING) g->rcount++;
     g->renders++;
     if (usedVT) g->vtOk++; else g->ciFb++;
-    // Classify fast vs slow for the scheduler. Valid whenever the source was in final orientation
-    // for this render (no rotation, or we pre-rotated): then VT-capability is a real property of
-    // the geometry's format. (Under per-geometry rotation it wouldn't be, so we skip it there.)
-    if (rot == 0 || rotApplied) g->vtState = usedVT ? 1 : 2;
+    // Classify fast vs slow for the scheduler. Only meaningful when we actually attempted the VT
+    // path this render (no zoom/pan transform, and source in final orientation). A transform forces
+    // CoreImage regardless of the geometry's own capability, so don't let it mislabel the geometry.
+    if (!xform && (rot == 0 || rotApplied)) g->vtState = usedVT ? 1 : 2;
     os_unfair_lock_unlock(&_lock);
     return YES;
 }
@@ -343,15 +437,17 @@ static BOOL vcam_cpuCopyPixelBuffer(CVPixelBufferRef src, CVPixelBufferRef dst) 
     // ~15 even though its own transfer was cheap. Now: render ALL fast geometries every source
     // frame unconditionally, then let the slow ones share the leftover budget round-robin.
     int rotNow = atomic_load_explicit(&_rotation, memory_order_relaxed);
+    BOOL xform = [self transformActive];   // zoom/pan need per-geometry CoreImage (VT can't do them)
 
-    // Rotate-once: when rotating, rotate the source a single time into a shared 420f intermediate,
-    // then every geometry VT-transfers from it on the fast path. This is the whole reason large
-    // 1080p geometries were starved under rotation -- each used to rotate independently via
-    // CoreImage, and three of those couldn't fit the per-frame budget. If the rotate fails, fall
-    // back to the old per-geometry CoreImage behavior (src unrotated, preRot=NO).
+    // Rotate-once: when rotating (and NOT doing a zoom/pan transform), rotate the source a single
+    // time into a shared 420f intermediate, then every geometry VT-transfers from it on the fast
+    // path. This is the whole reason large 1080p geometries were starved under rotation -- each used
+    // to rotate independently via CoreImage, and three of those couldn't fit the per-frame budget.
+    // If the rotate fails, fall back to per-geometry CoreImage (src unrotated, preRot=NO). With a
+    // zoom/pan transform active, VT can't help at all, so skip the intermediate and go full CoreImage.
     CVPixelBufferRef effSrc = src;
     BOOL preRot = NO;
-    if (rotNow != 0) {
+    if (rotNow != 0 && !xform) {
         CVPixelBufferRef r = [self rotatedSource:src rot:rotNow];
         if (r) { effSrc = r; preRot = YES; }
     }
@@ -359,9 +455,9 @@ static BOOL vcam_cpuCopyPixelBuffer(CVPixelBufferRef src, CVPixelBufferRef dst) 
     NSMutableArray<VCamGeom *> *fast = [NSMutableArray array];
     NSMutableArray<VCamGeom *> *slow = [NSMutableArray array];
     for (VCamGeom *g in live) {
-        // CI-only (slow) if the format itself is VT-incapable, or we're rotating per-geometry
-        // (preRot failed). With preRot, rotation is no longer a reason to be slow.
-        BOOL ci = (g->vtState == 2) || (rotNow != 0 && !preRot);
+        // CI-only (slow) if the format itself is VT-incapable, if a zoom/pan transform is active, or
+        // if we're rotating per-geometry (preRot failed). With preRot, rotation alone isn't slow.
+        BOOL ci = (g->vtState == 2) || xform || (rotNow != 0 && !preRot);
         if (ci) [slow addObject:g]; else [fast addObject:g];
     }
 

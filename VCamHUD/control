@@ -1,0 +1,9 @@
+Package: com.vcamplus.hud
+Name: VCamdebug HUD
+Version: 0.1.0
+Architecture: iphoneos-arm64
+Depends: firmware (>= 15.0), mobilesubstrate
+Description: Floating on-screen control grid for VCamdebug (pan/zoom/freeze/toggle/reset). SpringBoard overlay; no injection into the app under test.
+Author: VCamdebug
+Maintainer: VCamdebug
+Section: Tweaks

@@ -137,7 +137,7 @@ static void vcamplus_msd_init(void) {
     @autoreleasepool {
         NSString *proc = NSProcessInfo.processInfo.processName;
         if (![proc isEqualToString:@"mediaserverd"]) return;
-        NSLog(@"[vcam-msd] LOADED in mediaserverd (build 0.9.22, FIX: rotate-once -- when rotating, rotate the source a single time into a shared 420f buffer, then every geometry uses the fast VT path instead of each rotating via CoreImage. Fixes rotated 1080p starvation (rend 10-20 -> 30). Gated on rot!=0; non-rotated path unchanged. GEOM/CLIP diagnostics retained)");
+        NSLog(@"[vcam-msd] LOADED in mediaserverd (build 0.9.23, FEATURE: media transform (zoom/pan/freeze/background-fill) driven by the floating HUD via new Darwin notes (panUp/Down/Left/Right, zoomIn/Out, freeze, reset). Identity transform keeps the fast VT path untouched; zoom/pan route through CoreImage like rotation. GEOM/CLIP diagnostics + rotate-once retained)");
         NSLog(@"[vcam-msd] To activate: touch /var/mobile/Media/DCIM/vcam_msd_active");
         NSLog(@"[vcam-msd] Stats: /var/mobile/Media/DCIM/vcam_msd_stats.txt (every 5s)");
         (void)[VCamCore shared];

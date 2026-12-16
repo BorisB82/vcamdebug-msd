@@ -31,6 +31,20 @@ static NSString *const kVCamNoteEnable  = @"com.vcamplus.msd.enable";
 static NSString *const kVCamNoteDisable = @"com.vcamplus.msd.disable";
 static NSString *const kVCamNoteToggle  = @"com.vcamplus.msd.toggle";
 static NSString *const kVCamNoteReload  = @"com.vcamplus.msd.reload";
+// Floating-HUD controls (payload-less; each button posts one). Pan nudges the media center, zoom
+// nudges the scale, freeze holds the current frame, reset returns to identity.
+static NSString *const kVCamNotePanUp    = @"com.vcamplus.msd.panUp";
+static NSString *const kVCamNotePanDown  = @"com.vcamplus.msd.panDown";
+static NSString *const kVCamNotePanLeft  = @"com.vcamplus.msd.panLeft";
+static NSString *const kVCamNotePanRight = @"com.vcamplus.msd.panRight";
+static NSString *const kVCamNoteZoomIn   = @"com.vcamplus.msd.zoomIn";
+static NSString *const kVCamNoteZoomOut  = @"com.vcamplus.msd.zoomOut";
+static NSString *const kVCamNoteFreeze   = @"com.vcamplus.msd.freeze";
+static NSString *const kVCamNoteReset    = @"com.vcamplus.msd.reset";
+
+// HUD nudge steps.
+static const double kVCamPanStep  = 0.05;   // fraction of half-frame per press
+static const double kVCamZoomStep = 0.10;   // zoom multiplier delta per press
 
 // How far ahead of the playhead the render pump renders (~1.5 frames at 30fps). Big enough to
 // cover camera-emit jitter so the needed frame is always pre-rendered; small enough to stay well
@@ -63,7 +77,8 @@ static inline BOOL vcam_isLossyDestination(OSType fmt) {
     NDIShmSource *_ndiSource;
     __weak id<VCamFrameSource> _activeSource;  // -> _videoPlayer or _ndiSource
     dispatch_queue_t _ctrlQueue;    // serializes enable/disable/reload handling
-    int _noteTokens[4];
+    int _noteTokens[12];
+    _Atomic bool _frozen;           // HUD freeze: hold the current frame (render pump stops advancing)
     mach_timebase_info_data_t _tb;
 
     _Atomic uint64_t _hitTotal;
@@ -153,6 +168,9 @@ static inline BOOL vcam_isLossyDestination(OSType fmt) {
 // GPU-render it into the ready buffers the emit path copies from.
 - (void)renderTick {
     if (!atomic_load_explicit(&_enabled, memory_order_relaxed)) return;
+    // Freeze: stop feeding new source frames to the GPU. The ready-ring's newest slot stays put, so
+    // every emit keeps copying that same frame (copyFrameForPlayhead clamps to newest) -> frozen.
+    if (atomic_load_explicit(&_frozen, memory_order_relaxed)) return;
     id<VCamFrameSource> source = _activeSource;
     if (!source) return;
     // Pull the frame a little AHEAD of the playhead, with its timeline time. Rendering ahead keeps
@@ -181,18 +199,28 @@ static inline BOOL vcam_isLossyDestination(OSType fmt) {
 }
 
 - (void)registerControlNotifications {
-    NSArray<NSString *> *names = @[kVCamNoteEnable, kVCamNoteDisable, kVCamNoteToggle, kVCamNoteReload];
+    NSArray<NSString *> *names = @[kVCamNoteEnable, kVCamNoteDisable, kVCamNoteToggle, kVCamNoteReload,
+                                   kVCamNotePanUp, kVCamNotePanDown, kVCamNotePanLeft, kVCamNotePanRight,
+                                   kVCamNoteZoomIn, kVCamNoteZoomOut, kVCamNoteFreeze, kVCamNoteReset];
     __weak typeof(self) weakSelf = self;
     [names enumerateObjectsUsingBlock:^(NSString *name, NSUInteger i, BOOL *stop) {
         notify_register_dispatch(name.UTF8String, &self->_noteTokens[i], self->_ctrlQueue, ^(int token) {
             typeof(self) s = weakSelf; if (!s) return;
-            if      ([name isEqualToString:kVCamNoteEnable])  [s applyEnabled:YES];
-            else if ([name isEqualToString:kVCamNoteDisable]) [s applyEnabled:NO];
-            else if ([name isEqualToString:kVCamNoteToggle])  [s applyEnabled:!atomic_load(&s->_enabled)];
-            else if ([name isEqualToString:kVCamNoteReload])  [s reloadSource];
+            if      ([name isEqualToString:kVCamNoteEnable])   [s applyEnabled:YES];
+            else if ([name isEqualToString:kVCamNoteDisable])  [s applyEnabled:NO];
+            else if ([name isEqualToString:kVCamNoteToggle])   [s applyEnabled:!atomic_load(&s->_enabled)];
+            else if ([name isEqualToString:kVCamNoteReload])   [s reloadSource];
+            else if ([name isEqualToString:kVCamNotePanUp])    [s->_gpuProcessor nudgePanX:0 panY:+kVCamPanStep];
+            else if ([name isEqualToString:kVCamNotePanDown])  [s->_gpuProcessor nudgePanX:0 panY:-kVCamPanStep];
+            else if ([name isEqualToString:kVCamNotePanLeft])  [s->_gpuProcessor nudgePanX:-kVCamPanStep panY:0];
+            else if ([name isEqualToString:kVCamNotePanRight]) [s->_gpuProcessor nudgePanX:+kVCamPanStep panY:0];
+            else if ([name isEqualToString:kVCamNoteZoomIn])   [s->_gpuProcessor nudgeZoom:+kVCamZoomStep];
+            else if ([name isEqualToString:kVCamNoteZoomOut])  [s->_gpuProcessor nudgeZoom:-kVCamZoomStep];
+            else if ([name isEqualToString:kVCamNoteFreeze])   atomic_store(&s->_frozen, !atomic_load(&s->_frozen));
+            else if ([name isEqualToString:kVCamNoteReset]) { [s->_gpuProcessor resetTransform]; atomic_store(&s->_frozen, false); }
         });
     }];
-    NSLog(@"[vcam-msd] control notifications registered (enable/disable/toggle/reload)");
+    NSLog(@"[vcam-msd] control notifications registered (enable/disable/toggle/reload + HUD pan/zoom/freeze/reset)");
 }
 
 // Reads the frame-source mode from kVCamConfigPlist ({"mode": "ndi"} vs file/absent).
@@ -218,6 +246,15 @@ static inline BOOL vcam_isLossyDestination(OSType fmt) {
     // Rotation (degrees clockwise) from the shared plist, applied in the GPU transfer.
     NSDictionary *cfg = [NSDictionary dictionaryWithContentsOfFile:kVCamConfigPlist];
     [_gpuProcessor setRotationDegrees:[cfg[@"rotation"] intValue]];
+
+    // Media transform + background. Only override an axis the plist actually specifies, so an
+    // enable/disable toggle (which re-runs reconfigure) doesn't clobber live HUD pan/zoom nudges.
+    double z = [_gpuProcessor zoom], px = [_gpuProcessor panX], py = [_gpuProcessor panY];
+    if (cfg[@"zoom"] != nil) z = [cfg[@"zoom"] doubleValue];
+    if (cfg[@"panX"] != nil) px = [cfg[@"panX"] doubleValue];
+    if (cfg[@"panY"] != nil) py = [cfg[@"panY"] doubleValue];
+    [_gpuProcessor setTransformZoom:z panX:px panY:py];
+    [_gpuProcessor setBackgroundImagePath:[cfg[@"bgImage"] isKindOfClass:NSString.class] ? cfg[@"bgImage"] : nil];
 
     BOOL ndi = [self configuredNDIMode];
     _ndiMode = ndi;
