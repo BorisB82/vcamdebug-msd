@@ -66,6 +66,7 @@ therefore sum across surfaces — always reason per-geometry when diagnosing.
 | `common/VCamNDIShared.h` | Shared ABI (mmap layout, seqlock, demand signal) between the NDI daemon and the tweak. |
 | `VCamNDId/` | Standalone LaunchDaemon: receives the NDI stream and publishes UYVY frames into the shared-memory ring. |
 | `VCamControl/` | On-device app: pick source clip / mode / rotation, enable/disable, view the log. |
+| `VCamHUD/` | **Floating control HUD** (`com.vcamplus.hud`): a SpringBoard-side translucent 3×3 button grid (pan / zoom / freeze / power / reset) that posts the Darwin notifications below. No injection into the app under test; the app can't see it (separate process, window-server composited). See §3f. |
 | `VCamActivator/` | libactivator action to toggle the vcam. |
 | `VCamRecCC/` | Control Center toggle module for the recorder. |
 | `CamProbe/` | Diagnostic consumer app: opens the camera, measures delivered vs **distinct** (pixel-hashed) frame rate, repeats, drops, stutter. Ground truth for "what a real app sees." |
@@ -148,7 +149,24 @@ source. `N×(rotate+scale ≈24 ms)` becomes `1×rotate (~8 ms) + N×VT (~5 ms)`
 geometries render at 30 again. Fully gated on `rotation != 0`; the non-rotated path is
 untouched, and it falls back to per-geometry CoreImage if the one-time rotate fails.
 
-### 3e. NDI source (`NDIShmSource` + `VCamNDId`)
+### 3e. Media transform (zoom / pan / freeze / background)
+
+A global transform the HUD drives live (also settable in `vcam_msd.plist`):
+- **zoom** — `1.0` = crop-to-fill (default); `<1` shrinks the media so the margins show the
+  **background** (black, or a configured image scaled to cover); `>1` crops in further.
+- **pan** — `panX`/`panY` in `[-1,1]` shift the media's center by up to half a frame (+x right,
+  +y up).
+- **freeze** — the render pump stops advancing; the ready-ring's newest slot stays put, so every
+  emit keeps copying that same frame (`copyFrameForPlayhead` clamps to newest). The decoder keeps
+  running; unfreeze resumes live.
+
+Perf model mirrors rotation: an **identity** transform (zoom 1, pan 0) keeps the fast VT path
+untouched; any non-identity value routes **all** geometries through CoreImage (VT can't
+zoom/pan/letterbox), and `renderGeom` both skips VT and avoids mislabeling a geometry's
+VT-capability while the transform is active. So pan/zoom costs the CoreImage path *while engaged*
+(fine for deliberate debugging); turning it back to identity restores full VT throughput.
+
+### 3f. NDI source (`NDIShmSource` + `VCamNDId`)
 
 For a live feed, a standalone LaunchDaemon (`VCamNDId`) runs the NDI receiver (it can't live
 in mediaserverd) and publishes frames into a MAP_SHARED ring (`common/VCamNDIShared.h`):
@@ -175,10 +193,14 @@ IOSurface-backed `CVPixelBuffer` so VT accepts it — then it's just another `VC
 | `source` | Absolute path to the source clip (overrides the default `vcam.mp4`). |
 | `mode` | `"ndi"` for the live NDI source; file/absent = local mp4. |
 | `rotation` | Degrees (0/90/180/270) applied to the source. |
+| `zoom` / `panX` / `panY` | Media transform (see §3e). Only axes present here override live HUD state. |
+| `bgImage` | Path to the fill image for zoomed-out margins (absent/empty = black). |
 
-**Darwin notifications** (so the control app / activator / CC toggle steer the tweak without
-touching the pipeline): `com.vcamplus.msd.enable` / `.disable` / `.toggle` / `.reload`
-(re-read config + restart source) / `.render` / `.stats` / `.control`. Recorder:
+**Darwin notifications** (so the control app / activator / CC toggle / **floating HUD** steer the
+tweak without touching the pipeline): `com.vcamplus.msd.enable` / `.disable` / `.toggle` /
+`.reload` (re-read config + restart source) / `.render` / `.stats` / `.control`. HUD transform
+notes: `.panUp` / `.panDown` / `.panLeft` / `.panRight` / `.zoomIn` / `.zoomOut` / `.freeze`
+(toggle) / `.reset`. HUD self: `com.vcamplus.hud.toggle` (collapse/expand the grid). Recorder:
 `com.vcamplus.rec.start` / `.stop` / `.toggle`.
 
 ---
