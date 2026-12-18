@@ -20,6 +20,8 @@ SpringBoard, UI processes, or WebContent.
   the full diagnostics reference (stats file, rolling log fields, `CLIP`/`GEOM` lines, Cam Probe).
 - **[BUILD.md](BUILD.md)** — build (GitHub Actions) & install (Sileo), activation, source-video
   constraints, and verification.
+- **[ROADMAP.md](ROADMAP.md)** — what's done, what's built-but-untested (the HUD + transform), and
+  what's designed but not yet built (per-device licensing, SIMProbe EID, iOS 17 port validation).
 
 ## Quick start
 
